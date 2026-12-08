@@ -1,0 +1,27 @@
+//! Tests: statements and rows, values and conversions, parameters,
+//! errors, transactions, database files, threads, the compiled-in
+//! extensions, and many statements in a row.
+
+mod basic;
+mod derive;
+mod errors;
+mod ext;
+mod files;
+mod params;
+mod threads;
+mod tx;
+mod values;
+
+use pkg::{Connection, SqliteError, Value};
+
+/// A new in-memory database.
+pub fn mem() -> Connection { try Connection::open_in_memory() catch e { panic(f"{e}"); } }
+
+/// The error `f` throws; a panic when it throws none.
+pub fn err_of(f: fn() throws (SqliteError)) -> SqliteError {
+    try f() catch e { return e; };
+    panic("expected an error, got none");
+}
+
+/// The single value of `sql`.
+pub fn one(db: Connection, sql: str) -> Value { try db.query_value(sql) catch e { panic(f"{e}"); } }

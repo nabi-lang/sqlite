@@ -1,0 +1,163 @@
+use sup::{mem, one};
+use pkg::{Connection, Row, Value};
+
+#[test]
+fn crud() {
+    let db = mem();
+    try! db.execute("CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER)");
+    assert(try! db.execute("INSERT INTO people(name, age) VALUES (?1, ?2)", ["ada", 36]) == 1u64);
+    assert(db.last_insert_rowid() == 1);
+    assert(try! db.execute("INSERT INTO people(name, age) VALUES (?1, ?2), (?3, ?4)", ["bob", 7, "cy", none]) == 2u64);
+    assert(db.last_insert_rowid() == 3);
+    assert(try! db.execute("UPDATE people SET age = age + 1 WHERE age IS NOT NULL") == 2u64);
+    assert(db.changes() == 2u64);
+    let names: List<str> = List::new();
+    try! for r in try! db.query("SELECT name, age FROM people ORDER BY id") {
+        let age = try! r.get::<i64 | none>("age");
+        names.push(f"{try! r.get::<str>("name")}:{age ?? -1}");
+    }
+    assert(names == ["ada:37", "bob:8", "cy:-1"], names.join(","));
+    assert(try! db.execute("DELETE FROM people WHERE name = ?1", ["bob"]) == 1u64);
+    assert(one(db, "SELECT count(*) FROM people") == Value::Integer(2));
+    assert(db.total_changes() == 6u64);
+    // A statement that changes nothing reports 0, not the last count.
+    assert(try! db.execute("CREATE TABLE other(x)") == 0u64);
+    assert(try! db.execute("SELECT 1") == 0u64);
+    assert(try! db.execute("UPDATE people SET age = 0 WHERE 0") == 0u64);
+}
+
+#[test]
+fn statement_reuse() {
+    let db = mem();
+    try! db.execute("CREATE TABLE t(n INTEGER)");
+    let ins = try! db.prepare("INSERT INTO t VALUES (?1)");
+    let tx = try! db.begin();
+    for i in 0..1000 { try! ins.execute([i as i64]); }
+    try! tx.commit();
+    let sum = try! db.prepare("SELECT sum(n), count(*) FROM t WHERE n < ?1");
+    let r = try! sum.query_row([10]);
+    assert(try! r.get::<i64>(0usize) == 45 && try! r.get::<i64>(1usize) == 10);
+    let r2 = try! sum.query_row([1000]);
+    assert(try! r2.get::<i64>(0usize) == 499500);
+    // `query` collects; the statement can run again afterwards.
+    let q = try! db.prepare("SELECT n FROM t WHERE n % ?1 = 0 ORDER BY n");
+    assert((try! q.query([250])).len() == 4);
+    assert((try! q.query([500])).len() == 2);
+    // Empty parameters keep the earlier bindings.
+    assert((try! q.query()).len() == 2);
+}
+
+#[test]
+fn step_and_row() {
+    let db = mem();
+    let s = try! db.prepare("SELECT value AS v FROM json_each('[\"a\", \"b\", \"c\"]')");
+    assert(s.columns() == ["v"]);
+    let got: List<str> = List::new();
+    while try! s.step() { got.push(try! (try! s.row()).get::<str>("v")); }
+    assert(got == ["a", "b", "c"]);
+    // Done: stepping again starts over.
+    assert(try! s.step());
+    s.reset();
+    let rows: List<Row> = try! (try! db.query("SELECT 1 AS a, 2 AS b UNION ALL SELECT 3, 4")).collect_all();
+    assert(rows.len() == 2 && rows[1].values() == [Value::Integer(3), Value::Integer(4)]);
+    assert(rows[0].columns() == ["a", "b"] && rows[0].len() == 2);
+}
+
+#[test]
+fn rows_outlive_statement() {
+    let db = mem();
+    let rows: List<Row> = List::new();
+    {
+        let s = try! db.prepare("SELECT 'kept' || ?1");
+        rows.push(try! s.query_row([1]));
+    }
+    assert(try! rows[0].get::<str>(0usize) == "kept1");
+}
+
+#[test]
+fn metadata() {
+    let db = mem();
+    try! db.execute("CREATE TABLE t(n INTEGER, s VARCHAR(10), b BLOB)");
+    let s = try! db.prepare("SELECT n, s, b, n * 2 AS twice FROM t");
+    assert(s.columns() == ["n", "s", "b", "twice"]);
+    assert(s.decltype(0usize) == "INTEGER" && s.decltype(1usize) == "VARCHAR(10)" && s.decltype(3usize) == none && s.decltype(9usize) == none);
+    assert(s.is_readonly() && !(try! db.prepare("DELETE FROM t")).is_readonly());
+    assert(s.sql() == "SELECT n, s, b, n * 2 AS twice FROM t");
+    let p = try! db.prepare("SELECT ?, :a, @b, $c, ?7");
+    assert(p.parameter_count() == 7usize);
+    assert(p.parameter_name(2usize) == ":a" && p.parameter_name(3usize) == "@b" && p.parameter_name(4usize) == "$c");
+    assert(p.parameter_name(1usize) == none && p.parameter_name(0usize) == none && p.parameter_name(8usize) == none);
+}
+
+#[test]
+fn batch() {
+    let db = mem();
+    try! db.execute_batch("
+        -- schema
+        CREATE TABLE a(x);
+        CREATE TABLE b(y);
+        INSERT INTO a VALUES (1), (2);
+        INSERT INTO b SELECT x * 10 FROM a;
+        /* trailing comment */
+    ");
+    assert(one(db, "SELECT sum(y) FROM b") == Value::Integer(30));
+    try! db.execute_batch("");
+    try! db.execute_batch("  -- only a comment\n");
+    // Pragmas that return rows run too.
+    try! db.execute_batch("PRAGMA user_version = 7; PRAGMA user_version;");
+    assert(one(db, "PRAGMA user_version") == Value::Integer(7));
+}
+
+#[test]
+fn version_info() {
+    assert(pkg::version() == "3.55.0");
+    assert(pkg::version_number() == 3055000);
+    assert(pkg::source_id().starts_with("2026-12-07"));
+    assert(one(mem(), "SELECT sqlite_version()") == Value::Text("3.55.0"));
+}
+
+#[test]
+fn close_and_reopen() {
+    let db = mem();
+    assert(db.is_open() && db.path() == ":memory:" && db.is_autocommit() && !db.is_readonly());
+    let s = try! db.prepare("SELECT 1");
+    db.close();
+    assert(!db.is_open());
+    db.close();
+    let e = sup::err_of([ref s] || { _ = try s.step(); });
+    assert(e.kind() == pkg::ErrorKind::Misuse && e.message().contains("closed"), f"{e}");
+    let e2 = sup::err_of([ref db] || { _ = try db.execute("SELECT 1"); });
+    assert(e2.message().contains("open it again"), f"{e2}");
+    assert(db.last_insert_rowid() == 0 && db.changes() == 0u64);
+    db.interrupt();
+}
+
+#[test]
+fn many_statements() {
+    // Each statement is finalized when it leaves scope: none pile up.
+    let db = mem();
+    try! db.execute("CREATE TABLE t(n)");
+    for i in 0..20000 {
+        try! db.execute("INSERT INTO t VALUES (?1)", [i as i64]);
+        if i % 1000 == 0 { _ = try! db.query_value("SELECT count(*) FROM t"); }
+    }
+    assert(one(db, "SELECT count(*) FROM t") == Value::Integer(20000));
+    assert(db.statement_count() == 0usize);
+    let held = try! db.prepare("SELECT 1");
+    let rows = try! db.query("SELECT 2");
+    assert(db.statement_count() == 2usize);
+    _ = held.sql();
+    _ = rows.columns();
+}
+
+#[test]
+fn moved_connection() {
+    // A connection kept in a struct and handed around stays one.
+    struct App { db: Connection; }
+    let app = App { db: mem() };
+    try! app.db.execute("CREATE TABLE t(n)");
+    fn add(db: Connection, n: i64) { try! db.execute("INSERT INTO t VALUES (?1)", [n]); }
+    add(app.db, 1);
+    add(app.db, 2);
+    assert(one(app.db, "SELECT sum(n) FROM t") == Value::Integer(3));
+}

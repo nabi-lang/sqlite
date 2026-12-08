@@ -1,0 +1,49 @@
+use sup::{err_of, mem};
+use pkg::ErrorKind;
+
+#[derive(pkg::Sql, Debug)]
+struct Item {
+    id: i64;
+    name: str;
+    price: f64;
+    note: str | none;
+    qty: u32 = 1u32;
+    tags: List<u8> | none = none;
+}
+
+#[test]
+fn typed_rows() {
+    let db = mem();
+    try! db.execute_batch("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, price REAL, note TEXT, qty INTEGER);
+        INSERT INTO items(name, price, note, qty) VALUES ('pen', 1.5, NULL, 10), ('ink', 4, 'blue', 2)");
+    let xs = try! db.query_as::<Item>("SELECT * FROM items ORDER BY id");
+    assert(xs.len() == 2);
+    assert(xs[0].name == "pen" && xs[0].price == 1.5 && xs[0].note == none && xs[0].qty == 10u32);
+    assert(xs[1].price == 4.0 && xs[1].note == "blue" && xs[1].tags == none);
+    // Columns the query leaves out take the defaults; names match in any case.
+    let y = try! (try! db.query_row("SELECT 9 AS ID, 'x' AS Name, 0.5 AS price, NULL AS note")).to::<Item>();
+    assert(y.id == 9 && y.qty == 1u32);
+    let s = try! db.prepare("SELECT * FROM items WHERE qty > ?1");
+    assert((try! s.query_as::<Item>([5])).len() == 1);
+}
+
+#[test]
+fn typed_errors() {
+    let db = mem();
+    let e = err_of([ref db] || { _ = try db.query_as::<Item>("SELECT 1 AS id, 'a' AS name"); });
+    assert(e.kind() == ErrorKind::Range && e.message() == "no column `price`; the columns are `id`, `name`", e.message());
+    let e2 = err_of([ref db] || { _ = try db.query_as::<Item>("SELECT 1 AS id, NULL AS name, 1.0 AS price, NULL AS note"); });
+    assert(e2.message() == "column `name` (1): expected str, found null; read it as `str | none`", e2.message());
+}
+
+#[test]
+fn early_break_finalizes() {
+    let db = mem();
+    {
+        let rows = try! db.query("SELECT value FROM json_each('[1, 2, 3]')");
+        try! for r in rows {
+            if try! r.get::<i64>(0usize) == 2 { break; }
+        }
+    }
+    assert(db.statement_count() == 0usize);
+}

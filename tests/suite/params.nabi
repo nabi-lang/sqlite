@@ -1,0 +1,62 @@
+use sup::{err_of, mem};
+use pkg::Value;
+
+#[test]
+fn by_index_and_name() {
+    let db = mem();
+    let s = try! db.prepare("SELECT ?1, ?2, ?1");
+    try! s.bind_all(["a", "b"]);
+    assert((try! s.query_row()).values() == [Value::Text("a"), Value::Text("b"), Value::Text("a")]);
+    let n = try! db.prepare("SELECT :a, @b, $c");
+    try! n.bind(":a", 1);
+    try! n.bind("b", 2);
+    try! n.bind("$c", 3);
+    assert((try! n.query_row()).values() == [Value::Integer(1), Value::Integer(2), Value::Integer(3)]);
+    try! n.bind(1usize, 9);
+    assert(try! n.query_value() == Value::Integer(9));
+    let r = try! db.query_named("SELECT :x * :y", [("y", 3), (":x", 4)]);
+    assert((try! r.collect_all())[0].values() == [Value::Integer(12)]);
+    assert(try! db.execute_named("SELECT :q", [("q", none)]) == 0u64);
+}
+
+#[test]
+fn counts() {
+    let db = mem();
+    let e = err_of([ref db] || { _ = try db.execute("SELECT ?1, ?2", [1]); });
+    assert(e.kind() == pkg::ErrorKind::Range && e.message() == "the statement takes 2 parameters, but 1 was given", e.message());
+    assert(e.sql() == "SELECT ?1, ?2");
+    let e2 = err_of([ref db] || { _ = try db.execute("SELECT 1", [1, 2]); });
+    assert(e2.message() == "the statement takes 0 parameters, but 2 were given", e2.message());
+    let e3 = err_of([ref db] || { _ = try db.query_value("SELECT ?"); });
+    assert(e3.message() == "the statement takes 1 parameter, but 0 were given", e3.message());
+    let s = try! db.prepare("SELECT ?1");
+    let e4 = err_of([ref s] || { try s.bind(2usize, 1); });
+    assert(e4.message() == "parameter 2 is out of range: the statement has parameters 1 to 1", e4.message());
+    let e5 = err_of([ref s] || { try s.bind(0usize, 1); });
+    assert(e5.kind() == pkg::ErrorKind::Range);
+}
+
+#[test]
+fn names() {
+    let db = mem();
+    let s = try! db.prepare("SELECT :name, :age");
+    let e = err_of([ref s] || { try s.bind("nmae", 1); });
+    assert(e.message() == "no parameter `nmae`: the statement has parameters `:name`, `:age`", e.message());
+    let e2 = err_of([ref s] || { try s.bind_named([("name", "x")]); });
+    assert(e2.message() == "parameter `:age` is not given: add `(\":age\", value)`", e2.message());
+    let p = try! db.prepare("SELECT ?");
+    let e3 = err_of([ref p] || { try p.bind("x", 1); });
+    assert(e3.message() == "no parameter `x`: the statement has no named parameters", e3.message());
+}
+
+#[test]
+fn rebinding() {
+    let db = mem();
+    let s = try! db.prepare("SELECT ?1");
+    try! s.bind(1usize, "first");
+    assert(try! s.query_value() == Value::Text("first"));
+    assert(try! s.query_value(["second"]) == Value::Text("second"));
+    assert(try! s.query_value() == Value::Text("second"), "bindings stay");
+    s.clear_bindings();
+    assert(try! s.query_value() == Value::Null);
+}

@@ -1,0 +1,533 @@
+//! `Statement`: a prepared statement, and `Rows`, the rows of a query.
+
+use pkg::ffi;
+use pkg::value::param_value;
+use pkg::{FromRow, Param, Row, SqliteError, Value};
+use bare::ptr::{CPtr, ConstPtr, addr_of};
+
+/// A parameter by position (from 1, as in SQL's `?1`) or by name
+/// (`:id`, `@id`, `$id`; a bare `id` finds any of them).
+///
+/// ```nabi
+/// let db = try! sqlite::Connection::open_in_memory();
+/// let s = try! db.prepare("SELECT ?1 + :n");
+/// let p: sqlite::Parameter = 1usize;
+/// try! s.bind(p, 1);
+/// try! s.bind("n", 2);
+/// assert(try! s.query_value() == sqlite::Value::Integer(3));
+/// ```
+pub type Parameter = usize | str;
+
+/// A prepared statement. It is finalized when its owner leaves scope.
+/// Reuse it for many runs: `execute`, `query` and the others reset it
+/// and bind the new parameters first.
+///
+/// ```nabi
+/// let db = try! sqlite::Connection::open_in_memory();
+/// try! db.execute("CREATE TABLE t(n INTEGER)");
+/// let ins = try! db.prepare("INSERT INTO t VALUES (?1)");
+/// for n in 0..10 { try! ins.execute([n as i64]); }
+/// assert(try! db.query_value("SELECT sum(n) FROM t") == sqlite::Value::Integer(45));
+/// ```
+pub struct Statement {
+    st: usize;
+    db: Atomic<usize>;
+    sql: str;
+    cols: List<str>;
+}
+
+impl Drop for Statement {
+    fn drop(ref self) {
+        if self.st != 0usize {
+            unsafe { ffi::sqlite3_finalize(ffi::ptr(self.st)) };
+            self.st = 0usize;
+        }
+    }
+}
+
+impl Statement {
+    /// Prepare the first statement of `sql` on connection `db`; `rest`
+    /// is the byte offset of what follows it.
+    pub(pkg) fn prepare(db: Atomic<usize>, sql: str) throws (SqliteError) -> (Statement, usize) {
+        let h = try live(db, sql);
+        let raw: CPtr<c_void> = CPtr::null();
+        let tail: ConstPtr<u8> = ConstPtr::dangling();
+        let base = sql.as_ptr();
+        if sql.len() > 2147483647usize {
+            throw SqliteError::new(18, "the SQL text is longer than 2 GiB");
+        }
+        let rc = unsafe { ffi::sqlite3_prepare_v3(ffi::ptr(h), base, sql.len() as c_int, 0u32, addr_of(raw), addr_of(tail)) };
+        if rc != ffi::OK { throw SqliteError::of(h, rc, sql); }
+        let rest = if tail.addr() >= base.addr() { tail.addr() - base.addr() } else { sql.len() };
+        let st = raw.addr();
+        let s = Statement { st: st, db: db, sql: sql, cols: List::new() };
+        if st != 0usize {
+            let n = unsafe { ffi::sqlite3_column_count(raw) };
+            for i in 0..n {
+                s.cols.push(ffi::text(unsafe { ffi::sqlite3_column_name(raw, i) }));
+            }
+        }
+        (s, rest)
+    }
+
+    /// `true` when `sql` held only whitespace and comments.
+    pub(pkg) fn is_empty(self) -> bool { self.st == 0usize }
+
+    /// The SQL text it was prepared from.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// assert((try! db.prepare("SELECT 1")).sql() == "SELECT 1");
+    /// ```
+    pub fn sql(self) -> str { self.sql }
+
+    /// The names of the result columns; empty for a statement that
+    /// returns no rows.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// assert((try! db.prepare("SELECT 1 AS a, 2 AS b")).columns() == ["a", "b"]);
+    /// ```
+    pub fn columns(self) -> List<str> { self.cols }
+
+    /// The declared type of result column `i` (`INTEGER`, `TEXT` ..), or
+    /// `none` for an expression.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// try! db.execute("CREATE TABLE t(n INTEGER, s TEXT)");
+    /// let s = try! db.prepare("SELECT n, s, n + 1 FROM t");
+    /// assert(s.decltype(0usize) == "INTEGER" && s.decltype(2usize) == none);
+    /// ```
+    pub fn decltype(self, i: usize) -> str | none {
+        if self.st == 0usize || i >= self.cols.len() { return none; }
+        let p = unsafe { ffi::sqlite3_column_decltype(ffi::ptr(self.st), i as c_int) };
+        if p.addr() == 0usize { return none; }
+        ffi::text(p)
+    }
+
+    /// The number of parameters (the largest `?N`).
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// assert((try! db.prepare("SELECT ?, :a, ?5")).parameter_count() == 5usize);
+    /// ```
+    pub fn parameter_count(self) -> usize {
+        if self.st == 0usize { return 0usize; }
+        unsafe { ffi::sqlite3_bind_parameter_count(ffi::ptr(self.st)) } as usize
+    }
+
+    /// The name of parameter `i` (from 1) with its prefix (`:a`), or
+    /// `none` for a nameless `?`.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let s = try! db.prepare("SELECT ?, :a");
+    /// assert(s.parameter_name(1usize) == none && s.parameter_name(2usize) == ":a");
+    /// ```
+    pub fn parameter_name(self, i: usize) -> str | none {
+        if self.st == 0usize || i == 0usize || i > self.parameter_count() { return none; }
+        let p = unsafe { ffi::sqlite3_bind_parameter_name(ffi::ptr(self.st), i as c_int) };
+        if p.addr() == 0usize { return none; }
+        ffi::text(p)
+    }
+
+    /// `true` when the statement does not write the database.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// assert((try! db.prepare("SELECT 1")).is_readonly());
+    /// ```
+    pub fn is_readonly(self) -> bool {
+        self.st == 0usize || unsafe { ffi::sqlite3_stmt_readonly(ffi::ptr(self.st)) } != 0
+    }
+
+    /// The position of parameter `p`.
+    fn position(self, p: Parameter) throws (SqliteError) -> c_int {
+        let n = self.parameter_count();
+        match p {
+            i: usize => {
+                if i == 0usize || i > n {
+                    let has = if n == 0usize { "no parameters" } else { f"parameters 1 to {n}" };
+                    throw self.misuse(ffi::RANGE, f"parameter {i} is out of range: the statement has {has}");
+                }
+                i as c_int
+            },
+            name: str => {
+                let first = name.chars().next() ?? ' ';
+                let tries: List<str> = if first == ':' || first == '@' || first == '$' || first == '?' {
+                    [name]
+                } else {
+                    [":" + name, "@" + name, "$" + name]
+                };
+                for t in tries {
+                    let k = unsafe { ffi::sqlite3_bind_parameter_index(ffi::ptr(self.st), t) };
+                    if k > 0 { return k; }
+                }
+                let names: List<str> = List::new();
+                for i in 1..n + 1 {
+                    if let s: str = self.parameter_name(i) { names.push(f"`{s}`"); }
+                }
+                let has = if names.is_empty() { "no named parameters" } else { "parameters " + names.join(", ") };
+                throw self.misuse(ffi::RANGE, f"no parameter `{name}`: the statement has {has}");
+            },
+        }
+    }
+
+    fn misuse(self, code: i32, msg: str) -> SqliteError { SqliteError::new(code, msg).with_sql(self.sql) }
+
+    fn fail(self, rc: c_int) -> SqliteError { SqliteError::of(self.db.load(), rc, self.sql) }
+
+    /// Bind parameter `p` to `v`. Text and blobs are copied.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let s = try! db.prepare("SELECT :name || '!'");
+    /// try! s.bind(":name", "hi");
+    /// assert(try! s.query_value() == sqlite::Value::Text("hi!"));
+    /// ```
+    pub fn bind(self, p: Parameter, v: Param) throws (SqliteError) {
+        _ = try live(self.db, self.sql);
+        let i = try self.position(p);
+        let h = ffi::ptr(self.st);
+        let rc = match param_value(v) {
+            Value::Null => unsafe { ffi::sqlite3_bind_null(h, i) },
+            Value::Integer(n) => unsafe { ffi::sqlite3_bind_int64(h, i, n) },
+            Value::Real(x) => unsafe { ffi::sqlite3_bind_double(h, i, x) },
+            Value::Text(s) => {
+                // A null pointer would bind NULL: an empty text points at
+                // a byte it does not read.
+                let t = if s.is_empty() { " " } else { s };
+                unsafe { ffi::sqlite3_bind_text64(h, i, t.as_ptr(), s.len() as u64, ffi::transient(), ffi::UTF8) }
+            },
+            Value::Blob(b) => {
+                if b.is_empty() {
+                    unsafe { ffi::sqlite3_bind_zeroblob64(h, i, 0u64) }
+                } else {
+                    using held = bare::gc::pin(b) {
+                        let d = held.as_data_ptr();
+                        unsafe { ffi::sqlite3_bind_blob64(h, i, ConstPtr::<u8>::dangling().with_addr(d.addr()), b.len() as u64, ffi::transient()) }
+                    }
+                }
+            },
+        };
+        if rc != ffi::OK { throw self.fail(rc); }
+    }
+
+    /// Bind `ps` to parameters 1, 2, ..; there must be exactly as many
+    /// as the statement has.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let s = try! db.prepare("SELECT ?1 * ?2");
+    /// try! s.bind_all([6, 7]);
+    /// assert(try! s.query_value() == sqlite::Value::Integer(42));
+    /// ```
+    pub fn bind_all(self, ps: List<Param>) throws (SqliteError) {
+        let n = self.parameter_count();
+        if ps.len() != n {
+            let takes = if n == 1usize { "1 parameter" } else { f"{n} parameters" };
+            let given = if ps.len() == 1usize { "1 was given" } else { f"{ps.len()} were given" };
+            throw self.misuse(ffi::RANGE, f"the statement takes {takes}, but {given}");
+        }
+        for (k, v) in ps.iter().enumerate() { try self.bind(k + 1, v); }
+    }
+
+    /// Bind each `(name, value)` of `ps`; every named parameter of the
+    /// statement must be given.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let s = try! db.prepare("SELECT :a - :b");
+    /// try! s.bind_named([("b", 1), ("a", 10)]);
+    /// assert(try! s.query_value() == sqlite::Value::Integer(9));
+    /// ```
+    pub fn bind_named(self, ps: List<(str, Param)>) throws (SqliteError) {
+        let seen: Set<i32> = Set::new();
+        for (name, v) in ps {
+            let i = try self.position(name);
+            try self.bind(i as usize, v);
+            seen.insert(i);
+        }
+        let n = self.parameter_count();
+        for i in 1..n + 1 {
+            if !seen.contains(i as i32) {
+                let what = match self.parameter_name(i) {
+                    s: str => f"`{s}`",
+                    none => f"?{i}",
+                };
+                throw self.misuse(ffi::RANGE, f"parameter {what} is not given: add `(\"{what.trim_matches("`")}\", value)`");
+            }
+        }
+    }
+
+    /// Set every parameter back to NULL.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let s = try! db.prepare("SELECT ?1");
+    /// try! s.bind(1usize, 5);
+    /// s.clear_bindings();
+    /// assert(try! s.query_value() == sqlite::Value::Null);
+    /// ```
+    pub fn clear_bindings(self) {
+        if self.st != 0usize { unsafe { ffi::sqlite3_clear_bindings(ffi::ptr(self.st)) }; }
+    }
+
+    /// Ready to run from the start again; the bindings stay.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let s = try! db.prepare("SELECT 1 UNION ALL SELECT 2");
+    /// assert(try! s.step());
+    /// s.reset();
+    /// assert(try! s.step() && (try! s.row()).values() == [sqlite::Value::Integer(1)]);
+    /// ```
+    pub fn reset(self) {
+        if self.st != 0usize { unsafe { ffi::sqlite3_reset(ffi::ptr(self.st)) }; }
+    }
+
+    /// Run to the next row: `true` when there is one (read it with
+    /// `row`), `false` when the statement is done.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let s = try! db.prepare("SELECT 1 UNION ALL SELECT 2");
+    /// let n = 0;
+    /// while try! s.step() { n += 1; }
+    /// assert(n == 2);
+    /// ```
+    pub fn step(self) throws (SqliteError) -> bool {
+        _ = try live(self.db, self.sql);
+        let rc = unsafe { ffi::sqlite3_step(ffi::ptr(self.st)) };
+        if rc == ffi::ROW { return true; }
+        if rc == ffi::DONE { return false; }
+        let e = self.fail(rc);
+        unsafe { ffi::sqlite3_reset(ffi::ptr(self.st)) };
+        throw e;
+    }
+
+    /// The current row, after `step` returned `true`.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let s = try! db.prepare("SELECT 'a' AS x");
+    /// assert(try! s.step());
+    /// assert(try! (try! s.row()).get::<str>("x") == "a");
+    /// ```
+    pub fn row(self) throws (SqliteError) -> Row {
+        _ = try live(self.db, self.sql);
+        let h = ffi::ptr(self.st);
+        let vals: List<Value> = List::with_capacity(self.cols.len());
+        for k in 0..self.cols.len() {
+            let i = k as c_int;
+            let t = unsafe { ffi::sqlite3_column_type(h, i) };
+            let v = if t == ffi::INTEGER {
+                Value::Integer(unsafe { ffi::sqlite3_column_int64(h, i) })
+            } else if t == ffi::FLOAT {
+                Value::Real(unsafe { ffi::sqlite3_column_double(h, i) })
+            } else if t == ffi::TEXT {
+                // The bytes before their length: SQLite may convert.
+                let p = unsafe { ffi::sqlite3_column_text(h, i) };
+                let n = unsafe { ffi::sqlite3_column_bytes(h, i) } as usize;
+                if p.addr() == 0usize && n > 0usize { throw self.fail(ffi::NOMEM); }
+                Value::Text(str::from_utf8_lossy(ffi::bytes(p, n)))
+            } else if t == ffi::BLOB {
+                let p = unsafe { ffi::sqlite3_column_blob(h, i) };
+                let n = unsafe { ffi::sqlite3_column_bytes(h, i) } as usize;
+                if p.addr() == 0usize && n > 0usize { throw self.fail(ffi::NOMEM); }
+                Value::Blob(ffi::bytes(p, n))
+            } else {
+                Value::Null
+            };
+            vals.push(v);
+        }
+        Row::new(self.cols, vals)
+    }
+
+    /// Reset, bind `ps` and run the statement to its end. The number of
+    /// rows it inserted, updated or deleted.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// try! db.execute("CREATE TABLE t(n)");
+    /// let s = try! db.prepare("INSERT INTO t VALUES (?1), (?1)");
+    /// assert(try! s.execute([3]) == 2u64);
+    /// ```
+    #[discardable]
+    pub fn execute(self, ps: List<Param> = []) throws (SqliteError) -> u64 {
+        try self.start(ps);
+        let h = ffi::ptr(self.db.load());
+        let before = unsafe { ffi::sqlite3_total_changes64(h) };
+        while try self.step() {}
+        self.reset();
+        // sqlite3_changes() keeps the last INSERT, UPDATE or DELETE's
+        // count: a statement that changed nothing reports 0.
+        if unsafe { ffi::sqlite3_total_changes64(h) } == before { return 0u64; }
+        unsafe { ffi::sqlite3_changes64(h) } as u64
+    }
+
+    /// Reset, bind `ps` and collect every row.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let s = try! db.prepare("SELECT value FROM json_each(?1)");
+    /// let rows = try! s.query(["[1, 2, 3]"]);
+    /// assert(rows.len() == 3);
+    /// ```
+    pub fn query(self, ps: List<Param> = []) throws (SqliteError) -> List<Row> {
+        try self.start(ps);
+        let out: List<Row> = List::new();
+        while try self.step() { out.push(try self.row()); }
+        self.reset();
+        out
+    }
+
+    /// Reset, bind `ps` and read every row as a `T`.
+    ///
+    /// ```nabi
+    /// #[derive(sqlite::Sql)]
+    /// struct Sq { n: i64; sq: i64; }
+    ///
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let s = try! db.prepare("SELECT value AS n, value * value AS sq FROM json_each(?1)");
+    /// let xs = try! s.query_as::<Sq>(["[2, 3]"]);
+    /// assert(xs[1].sq == 9);
+    /// ```
+    pub fn query_as<T: FromRow>(self, ps: List<Param> = []) throws (SqliteError) -> List<T> {
+        try self.start(ps);
+        let out: List<T> = List::new();
+        while try self.step() { out.push(try T::from_row(try self.row())); }
+        self.reset();
+        out
+    }
+
+    /// Reset, bind `ps` and return the first row; an error when there is
+    /// none.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let s = try! db.prepare("SELECT ?1 + 1 AS n");
+    /// assert(try! (try! s.query_row([1])).get::<i64>("n") == 2);
+    /// ```
+    pub fn query_row(self, ps: List<Param> = []) throws (SqliteError) -> Row {
+        match try self.query_opt(ps) {
+            r: Row => r,
+            none => throw self.misuse(ffi::DONE, "the query returned no rows; use `query_opt` when there may be none"),
+        }
+    }
+
+    /// Reset, bind `ps` and return the first row, or `none`.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let s = try! db.prepare("SELECT 1 WHERE ?1");
+    /// assert(try! s.query_opt([false]) is none);
+    /// ```
+    pub fn query_opt(self, ps: List<Param> = []) throws (SqliteError) -> Row | none {
+        try self.start(ps);
+        let r: Row | none = if try self.step() { try self.row() } else { none };
+        self.reset();
+        r
+    }
+
+    /// The first column of the first row, after binding `ps`; `Null`
+    /// when there is no row.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let s = try! db.prepare("SELECT upper(?1)");
+    /// assert(try! s.query_value(["x"]) == sqlite::Value::Text("X"));
+    /// ```
+    pub fn query_value(self, ps: List<Param> = []) throws (SqliteError) -> Value {
+        if self.cols.is_empty() {
+            throw self.misuse(ffi::MISUSE, "the statement returns no columns; run it with `execute`");
+        }
+        match try self.query_opt(ps) {
+            r: Row => r.values()[0],
+            none => Value::Null,
+        }
+    }
+
+    /// Reset and, unless `ps` is empty for a statement that has
+    /// parameters (keep the earlier bindings), bind `ps`.
+    fn start(self, ps: List<Param>) throws (SqliteError) {
+        _ = try live(self.db, self.sql);
+        unsafe { ffi::sqlite3_reset(ffi::ptr(self.st)) };
+        if !ps.is_empty() || self.parameter_count() == 0usize { try self.bind_all(ps); }
+    }
+}
+
+/// A statement's rows, read one at a time: what `Connection::query`
+/// returns. It owns its statement.
+///
+/// ```nabi
+/// let db = try! sqlite::Connection::open_in_memory();
+/// let total = 0i64;
+/// try! for row in try! db.query("SELECT value FROM json_each('[1, 2, 3, 4]')") {
+///     total += try! row.get::<i64>(0usize);
+/// }
+/// assert(total == 10);
+/// ```
+pub struct Rows {
+    s: Statement;
+    done: bool;
+}
+
+impl Rows {
+    pub(pkg) fn new(s: Statement) -> Rows { Rows { s: s, done: false } }
+
+    /// The names of the result columns.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// assert((try! db.query("SELECT 1 AS a")).columns() == ["a"]);
+    /// ```
+    pub fn columns(self) -> List<str> { self.s.columns() }
+
+    /// Every remaining row.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let rows = try! (try! db.query("SELECT 1 UNION ALL SELECT 2")).collect_all();
+    /// assert(rows.len() == 2);
+    /// ```
+    pub fn collect_all(ref self) throws (SqliteError) -> List<Row> {
+        let out: List<Row> = List::new();
+        loop {
+            match try self.next() {
+                r: Row => out.push(r),
+                none => break,
+            }
+        }
+        out
+    }
+}
+
+impl TryIterator for Rows {
+    type Item = Row;
+    type Error = SqliteError;
+
+    /// The next row, or `none` at the end.
+    fn next(ref self) throws (SqliteError) -> Row | none {
+        if self.done { return none; }
+        if !(try self.s.step() catch e {
+            self.done = true;
+            throw e;
+        }) {
+            self.done = true;
+            return none;
+        }
+        try self.s.row()
+    }
+}
+
+/// The handle of an open connection; an error naming `sql` once it is
+/// closed.
+pub(pkg) fn live(db: Atomic<usize>, sql: str) throws (SqliteError) -> usize {
+    let h = db.load();
+    if h == 0usize {
+        throw SqliteError::new(ffi::MISUSE, "the connection is closed; open it again with `Connection::open`").with_sql(sql);
+    }
+    h
+}

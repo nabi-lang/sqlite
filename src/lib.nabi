@@ -1,0 +1,93 @@
+//! SQLite 3 for Nabi, with the library built in: the package carries
+//! SQLite's amalgamation (vendor/sqlite3.c), which Nabi's C compiler
+//! builds with the package, so nothing is installed on the machine and
+//! every target with a C library gets the same SQLite.
+//!
+//! A `Connection` runs SQL with parameters bound, never spliced in;
+//! `Statement`s are prepared once and run many times; rows come back as
+//! `Row`s whose columns read as typed values through `FromSql`.
+//! `Transaction` rolls back unless committed. FTS5, R*Tree, JSON and
+//! the math functions are compiled in.
+
+pub mod connection;
+pub mod error;
+pub mod row;
+pub mod statement;
+pub mod transaction;
+pub mod value;
+
+mod ffi;
+
+pub use connection::{Connection, OpenFlags};
+pub use error::{ErrorKind, SqliteError};
+pub use row::{Column, FromRow, Row};
+pub use statement::{Parameter, Rows, Statement};
+pub use transaction::Transaction;
+pub use value::{FromSql, Param, ToSql, Value};
+
+/// The version of the SQLite built in, `3.55.0`.
+///
+/// ```nabi
+/// assert(sqlite::version().starts_with("3."));
+/// ```
+pub fn version() -> str { ffi::text(unsafe { ffi::sqlite3_libversion() }) }
+
+/// The built-in SQLite's version as a number, `3055000` for 3.55.0.
+///
+/// ```nabi
+/// assert(sqlite::version_number() >= 3055000);
+/// ```
+pub fn version_number() -> i32 { unsafe { ffi::sqlite3_libversion_number() } }
+
+/// SQLite's source id: the check-in date and hash it was built from.
+///
+/// ```nabi
+/// assert(sqlite::source_id().len() > 20usize);
+/// ```
+pub fn source_id() -> str { ffi::text(unsafe { ffi::sqlite3_sourceid() }) }
+
+/// `true` when SQLite was built for threads (serialized mode); `false`
+/// on wasm32, which has none.
+///
+/// ```nabi
+/// let t = sqlite::threadsafe();
+/// assert(t || !t);
+/// ```
+pub fn threadsafe() -> bool { unsafe { ffi::sqlite3_threadsafe() } != 0 }
+
+/// `#[derive(Sql)]`: `FromRow` for a struct with named fields. Each
+/// field reads the column of its name (any case) as its type; a column
+/// the row lacks takes the field's default (`f: T = expr`), else is an
+/// error. A NULL needs a `T | none` field.
+///
+/// ```nabi
+/// #[derive(sqlite::Sql)]
+/// struct User { id: i64; name: str; email: str | none; admin: bool = false; }
+///
+/// let db = try! sqlite::Connection::open_in_memory();
+/// try! db.execute_batch("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT, email TEXT);
+///     INSERT INTO users(name) VALUES ('ada'), ('bob')");
+/// let users = try! db.query_as::<User>("SELECT * FROM users ORDER BY id");
+/// assert(users.len() == 2 && users[1].name == "bob" && users[1].email == none && !users[1].admin);
+/// ```
+#[impl_derive(Sql)]
+pub @derive {
+    impl pkg::FromRow for @Self {
+        fn from_row(r: pkg::Row) throws (pkg::SqliteError) -> Self {
+            return @Self {
+                @for_fields {
+                    @apply_if(@field.has_default) {
+                        @field: if r.has(@field.name.as_str()) {
+                            try r.get::<@field.type>(@field.name.as_str())
+                        } else {
+                            @field.default
+                        },
+                    }
+                    @apply_if(!@field.has_default) {
+                        @field: try r.get::<@field.type>(@field.name.as_str()),
+                    }
+                }
+            };
+        }
+    }
+}

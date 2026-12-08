@@ -1,0 +1,56 @@
+use sup::{mem, one};
+use pkg::Value;
+
+#[test]
+fn fts5() {
+    let db = mem();
+    try! db.execute_batch("CREATE VIRTUAL TABLE docs USING fts5(title, body)");
+    let ins = try! db.prepare("INSERT INTO docs VALUES (?1, ?2)");
+    try! ins.execute(["butterfly", "a nabi flies over the garden"]);
+    try! ins.execute(["moth", "flies at night toward the lamp"]);
+    try! ins.execute(["bee", "makes honey"]);
+    let hits: List<str> = List::new();
+    try! for r in try! db.query("SELECT title FROM docs WHERE docs MATCH ?1 ORDER BY rank", ["flies"]) {
+        hits.push(try! r.get::<str>(0usize));
+    }
+    assert(hits.len() == 2 && hits.contains("moth") && hits.contains("butterfly"), hits.join(","));
+    assert(one(db, "SELECT highlight(docs, 1, '[', ']') FROM docs WHERE docs MATCH 'honey'") == Value::Text("makes [honey]"));
+}
+
+#[test]
+fn json() {
+    let db = mem();
+    assert(one(db, "SELECT json_extract('{\"a\": [1, 2, {\"b\": \"c\"}]}', '$.a[2].b')") == Value::Text("c"));
+    assert(one(db, "SELECT json_group_array(value) FROM json_each('[3, 1, 2]')") == Value::Text("[3,1,2]"));
+    assert(one(db, "SELECT json_valid(jsonb('{}'), 8)") == Value::Integer(1));
+}
+
+#[test]
+fn math() {
+    let db = mem();
+    assert(one(db, "SELECT sqrt(16) + pow(2, 3) + floor(2.7) + ln(1)") == Value::Real(14.0));
+    assert(one(db, "SELECT round(pi(), 5)") == Value::Real(3.14159));
+}
+
+#[test]
+fn rtree() {
+    let db = mem();
+    try! db.execute_batch("CREATE VIRTUAL TABLE box USING rtree(id, x0, x1, y0, y1);
+        INSERT INTO box VALUES (1, 0, 10, 0, 10), (2, 20, 30, 20, 30)");
+    assert(one(db, "SELECT id FROM box WHERE x0 <= 5 AND x1 >= 5 AND y0 <= 5 AND y1 >= 5") == Value::Integer(1));
+}
+
+#[test]
+fn strict_and_quoting() {
+    let db = mem();
+    // Double quotes name identifiers only (SQLITE_DQS=0).
+    try db.execute("SELECT \"no such column\"") catch e {
+        assert(e.message().starts_with("no such column: \"no such column\""), e.message());
+    };
+    try! db.execute("CREATE TABLE s(n INTEGER) STRICT");
+    try db.execute("INSERT INTO s VALUES ('x')") catch e {
+        assert(e.kind() == pkg::ErrorKind::Constraint, f"{e:?}");
+        return;
+    };
+    panic("STRICT took text into an INTEGER column");
+}

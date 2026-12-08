@@ -1,0 +1,107 @@
+//! `Transaction`: a transaction or savepoint that rolls back unless it
+//! is committed.
+
+use pkg::SqliteError;
+use pkg::ffi;
+use pkg::statement::live;
+use bare::ptr::CPtr;
+
+/// An open transaction (`Connection::begin`) or savepoint
+/// (`Connection::savepoint`). Statements run on the connection as
+/// usual; `commit` keeps their changes, and a transaction dropped
+/// before it (an error that leaves the scope, say) rolls them back.
+///
+/// ```nabi
+/// fn transfer(db: sqlite::Connection, n: i64) throws (sqlite::SqliteError) {
+///     let tx = try db.begin();
+///     try db.execute("UPDATE acct SET bal = bal - ?1 WHERE id = 1", [n]);
+///     try db.execute("UPDATE acct SET bal = bal + ?1 WHERE id = 2", [n]);
+///     try tx.commit();
+/// }
+///
+/// let db = try! sqlite::Connection::open_in_memory();
+/// try! db.execute_batch("CREATE TABLE acct(id INTEGER PRIMARY KEY, bal INTEGER CHECK (bal >= 0));
+///     INSERT INTO acct VALUES (1, 10), (2, 0)");
+/// try! transfer(db, 4);
+/// try transfer(db, 100) catch e { assert(e.kind() == sqlite::ErrorKind::Constraint); };
+/// assert(try! db.query_value("SELECT bal FROM acct WHERE id = 2") == sqlite::Value::Integer(4));
+/// ```
+pub struct Transaction {
+    db: Atomic<usize>;
+    end: str;
+    undo: str;
+    open: bool;
+}
+
+impl Drop for Transaction {
+    fn drop(ref self) {
+        if self.open {
+            self.open = false;
+            let h = self.db.load();
+            // After a failed COMMIT, or one SQLite rolled back itself,
+            // there may be nothing left to undo.
+            if h != 0usize && unsafe { ffi::sqlite3_get_autocommit(ffi::ptr(h)) } == 0 {
+                unsafe { ffi::sqlite3_exec(ffi::ptr(h), self.undo, CPtr::null(), CPtr::null(), CPtr::null()) };
+            }
+        }
+    }
+}
+
+impl Transaction {
+    pub(pkg) fn start(db: Atomic<usize>, begin: str, end: str, undo: str) throws (SqliteError) -> Transaction {
+        try run(db, begin);
+        Transaction { db: db, end: end, undo: undo, open: true }
+    }
+
+    /// Keep the changes (`COMMIT`, or `RELEASE` for a savepoint).
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// try! db.execute("CREATE TABLE t(n)");
+    /// let tx = try! db.begin();
+    /// try! db.execute("INSERT INTO t VALUES (1)");
+    /// try! tx.commit();
+    /// assert(try! db.query_value("SELECT count(*) FROM t") == sqlite::Value::Integer(1));
+    /// ```
+    pub fn commit(ref self) throws (SqliteError) {
+        try self.check();
+        try run(self.db, self.end);
+        self.open = false;
+    }
+
+    /// Undo the changes now. Dropping the transaction does the same.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// try! db.execute("CREATE TABLE t(n)");
+    /// let tx = try! db.begin();
+    /// try! db.execute("INSERT INTO t VALUES (1)");
+    /// try! tx.rollback();
+    /// assert(try! db.query_value("SELECT count(*) FROM t") == sqlite::Value::Integer(0));
+    /// ```
+    pub fn rollback(ref self) throws (SqliteError) {
+        try self.check();
+        self.open = false;
+        try run(self.db, self.undo);
+    }
+}
+
+impl Transaction {
+    fn check(self) throws (SqliteError) {
+        if !self.open {
+            throw SqliteError::new(ffi::MISUSE, "the transaction is over: it was committed or rolled back").with_sql(self.end);
+        }
+    }
+}
+
+fn run(db: Atomic<usize>, sql: str) throws (SqliteError) {
+    let h = try live(db, sql);
+    let rc = unsafe { ffi::sqlite3_exec(ffi::ptr(h), sql, CPtr::null(), CPtr::null(), CPtr::null()) };
+    if rc != ffi::OK {
+        let e = SqliteError::of(h, rc, sql);
+        if e.msg.contains("within a transaction") {
+            throw SqliteError::new(e.code, e.msg + "; nest with `savepoint` instead").with_sql(sql);
+        }
+        throw e;
+    }
+}

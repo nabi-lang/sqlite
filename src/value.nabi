@@ -1,0 +1,318 @@
+//! SQLite values: `Value` (the five storage classes), `Param` (what a
+//! statement takes) and the `ToSql` / `FromSql` conversions.
+
+use pkg::SqliteError;
+use pkg::ffi;
+
+/// One SQLite value, by storage class.
+///
+/// ```nabi
+/// use sqlite::Value;
+/// let db = try! sqlite::Connection::open_in_memory();
+/// let v = try! db.query_value("SELECT x'00ff'");
+/// assert(v == Value::Blob([0u8, 255u8]));
+/// ```
+#[derive(Clone, PartialEq, Debug)]
+pub enum Value {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(str),
+    Blob(List<u8>),
+}
+
+impl Value {
+    /// The storage class's SQL name: `null`, `integer`, `real`, `text`
+    /// or `blob`, as `typeof()` returns it.
+    ///
+    /// ```nabi
+    /// assert(sqlite::Value::Real(1.5).kind() == "real");
+    /// ```
+    pub fn kind(self) -> str {
+        match self {
+            Value::Null => "null",
+            Value::Integer(_) => "integer",
+            Value::Real(_) => "real",
+            Value::Text(_) => "text",
+            Value::Blob(_) => "blob",
+        }
+    }
+
+    /// `true` for `Null`.
+    ///
+    /// ```nabi
+    /// assert(sqlite::Value::Null.is_null());
+    /// ```
+    pub fn is_null(self) -> bool { self == Value::Null }
+}
+
+impl Display for Value {
+    /// The value as SQL would print it: `NULL`, `42`, `1.5`, the text
+    /// as is, a blob as `x'..'`.
+    fn fmt(self, ref f: Formatter) throws (FmtError) {
+        let s = match self {
+            Value::Null => "NULL",
+            Value::Integer(n) => f"{n}",
+            Value::Real(x) => f"{x}",
+            Value::Text(t) => t,
+            Value::Blob(b) => {
+                let o = StrBuf::new();
+                o.push_str("x'");
+                for c in b { o.push_str(f"{c:02x}"); }
+                o.push('\'');
+                o.to_str()
+            },
+        };
+        try f.write_str(s)
+    }
+}
+
+/// A statement parameter. A literal fits as is (`[1, 2.5, "a", true,
+/// none, [0u8]]`); other integer types go through `as i64`, and any
+/// `ToSql` type through `.to_sql()`.
+///
+/// ```nabi
+/// let db = try! sqlite::Connection::open_in_memory();
+/// let n: i32 = 3;
+/// let ps: List<sqlite::Param> = [n as i64, "x", none];
+/// assert(try! db.query_value("SELECT ?1 || ?2 || coalesce(?3, '-')", ps) == sqlite::Value::Text("3x-"));
+/// ```
+pub type Param = i64 | f64 | str | bool | List<u8> | Value | none;
+
+/// `p` as a `Value`.
+pub(pkg) fn param_value(p: Param) -> Value {
+    match p {
+        n: i64 => Value::Integer(n),
+        x: f64 => Value::Real(x),
+        s: str => Value::Text(s),
+        b: bool => Value::Integer(if b { 1i64 } else { 0i64 }),
+        l: List<u8> => Value::Blob(l),
+        v: Value => v,
+        none => Value::Null,
+    }
+}
+
+/// A Nabi value as an SQLite value.
+///
+/// ```nabi
+/// use sqlite::ToSql;
+/// struct Cents(i64);
+/// impl ToSql for Cents {
+///     fn to_sql(self) -> sqlite::Value { sqlite::Value::Integer(self.0) }
+/// }
+/// let db = try! sqlite::Connection::open_in_memory();
+/// assert(try! db.query_value("SELECT ?1 / 100", [Cents(250).to_sql()]) == sqlite::Value::Integer(2));
+/// ```
+pub trait ToSql {
+    fn to_sql(self) -> Value;
+}
+
+/// A Nabi value from an SQLite value; the target type decides how `v`
+/// reads. A NULL reads only as `T | none` or `Value`.
+///
+/// ```nabi
+/// use sqlite::{FromSql, SqliteError, Value};
+/// struct Flag(bool);
+/// impl FromSql for Flag {
+///     fn from_sql(v: Value) throws (SqliteError) -> Flag { Flag(try bool::from_sql(v)) }
+/// }
+/// let db = try! sqlite::Connection::open_in_memory();
+/// let f: Flag = try! db.query_row("SELECT 1", []).get(0);
+/// assert(f.0);
+/// ```
+pub trait FromSql {
+    fn from_sql(v: Value) throws (SqliteError) -> Self;
+}
+
+/// A value that does not fit type `want`, with what to write instead.
+pub(pkg) fn mismatch(v: Value, want: str) -> SqliteError {
+    let help = match v {
+        Value::Null => f"; read it as `{want} | none`",
+        Value::Integer(_) => "; read it as `i64`",
+        Value::Real(_) => "; read it as `f64`",
+        Value::Text(_) => "; read it as `str`",
+        Value::Blob(_) => "; read it as `List<u8>`",
+    };
+    SqliteError::new(ffi::MISMATCH, f"expected {want}, found {v.kind()}{help}")
+}
+
+impl ToSql for Value {
+    fn to_sql(self) -> Value { self }
+}
+
+impl FromSql for Value {
+    fn from_sql(v: Value) throws (SqliteError) -> Value { v }
+}
+
+impl ToSql for i64 {
+    fn to_sql(self) -> Value { Value::Integer(self) }
+}
+
+impl FromSql for i64 {
+    fn from_sql(v: Value) throws (SqliteError) -> i64 {
+        match v {
+            Value::Integer(n) => n,
+            _ => throw mismatch(v, "i64"),
+        }
+    }
+}
+
+impl ToSql for i8 { fn to_sql(self) -> Value { Value::Integer(self as i64) } }
+impl ToSql for i16 { fn to_sql(self) -> Value { Value::Integer(self as i64) } }
+impl ToSql for i32 { fn to_sql(self) -> Value { Value::Integer(self as i64) } }
+impl ToSql for isize { fn to_sql(self) -> Value { Value::Integer(self as i64) } }
+impl ToSql for u8 { fn to_sql(self) -> Value { Value::Integer(self as i64) } }
+impl ToSql for u16 { fn to_sql(self) -> Value { Value::Integer(self as i64) } }
+impl ToSql for u32 { fn to_sql(self) -> Value { Value::Integer(self as i64) } }
+
+/// An integer column as type `want`, in `[lo, hi]`.
+fn int_in(v: Value, want: str, lo: i64, hi: i64) throws (SqliteError) -> i64 {
+    let n = match v {
+        Value::Integer(n) => n,
+        _ => throw mismatch(v, want),
+    };
+    if n < lo || n > hi {
+        throw SqliteError::new(ffi::RANGE, f"{n} is out of range for {want}; read it as `i64`");
+    }
+    n
+}
+
+impl FromSql for i8 {
+    fn from_sql(v: Value) throws (SqliteError) -> i8 { (try int_in(v, "i8", -128i64, 127i64)) as i8 }
+}
+
+impl FromSql for i16 {
+    fn from_sql(v: Value) throws (SqliteError) -> i16 { (try int_in(v, "i16", -32768i64, 32767i64)) as i16 }
+}
+
+impl FromSql for i32 {
+    fn from_sql(v: Value) throws (SqliteError) -> i32 {
+        (try int_in(v, "i32", -2147483648i64, 2147483647i64)) as i32
+    }
+}
+
+impl FromSql for isize {
+    fn from_sql(v: Value) throws (SqliteError) -> isize {
+        (try int_in(v, "isize", isize::MIN as i64, isize::MAX as i64)) as isize
+    }
+}
+
+impl FromSql for u8 {
+    fn from_sql(v: Value) throws (SqliteError) -> u8 { (try int_in(v, "u8", 0i64, 255i64)) as u8 }
+}
+
+impl FromSql for u16 {
+    fn from_sql(v: Value) throws (SqliteError) -> u16 { (try int_in(v, "u16", 0i64, 65535i64)) as u16 }
+}
+
+impl FromSql for u32 {
+    fn from_sql(v: Value) throws (SqliteError) -> u32 { (try int_in(v, "u32", 0i64, 4294967295i64)) as u32 }
+}
+
+impl FromSql for u64 {
+    fn from_sql(v: Value) throws (SqliteError) -> u64 { (try int_in(v, "u64", 0i64, i64::MAX)) as u64 }
+}
+
+impl FromSql for usize {
+    fn from_sql(v: Value) throws (SqliteError) -> usize {
+        let hi = if usize::MAX as u64 > i64::MAX as u64 { i64::MAX } else { usize::MAX as i64 };
+        (try int_in(v, "usize", 0i64, hi)) as usize
+    }
+}
+
+impl ToSql for f64 {
+    fn to_sql(self) -> Value { Value::Real(self) }
+}
+
+impl FromSql for f64 {
+    /// A real, or an integer as the nearest `f64`.
+    fn from_sql(v: Value) throws (SqliteError) -> f64 {
+        match v {
+            Value::Real(x) => x,
+            Value::Integer(n) => n as f64,
+            _ => throw mismatch(v, "f64"),
+        }
+    }
+}
+
+impl ToSql for f32 {
+    fn to_sql(self) -> Value { Value::Real(self as f64) }
+}
+
+impl FromSql for f32 {
+    fn from_sql(v: Value) throws (SqliteError) -> f32 { (try f64::from_sql(v)) as f32 }
+}
+
+impl ToSql for bool {
+    fn to_sql(self) -> Value { Value::Integer(if self { 1i64 } else { 0i64 }) }
+}
+
+impl FromSql for bool {
+    /// An integer: 0 is `false`, any other `true`.
+    fn from_sql(v: Value) throws (SqliteError) -> bool {
+        match v {
+            Value::Integer(n) => n != 0i64,
+            _ => throw mismatch(v, "bool"),
+        }
+    }
+}
+
+impl ToSql for str {
+    fn to_sql(self) -> Value { Value::Text(self) }
+}
+
+impl FromSql for str {
+    fn from_sql(v: Value) throws (SqliteError) -> str {
+        match v {
+            Value::Text(s) => s,
+            _ => throw mismatch(v, "str"),
+        }
+    }
+}
+
+impl ToSql for char {
+    fn to_sql(self) -> Value { Value::Text(self.to_str()) }
+}
+
+impl FromSql for char {
+    fn from_sql(v: Value) throws (SqliteError) -> char {
+        let s = try str::from_sql(v);
+        let cs = s.chars();
+        let c = cs.next() ?? { throw SqliteError::new(ffi::MISMATCH, "expected char, found empty text; read it as `str`"); };
+        if cs.next() is char {
+            throw SqliteError::new(ffi::MISMATCH, f"expected char, found text of {s.chars().count()} characters; read it as `str`");
+        }
+        c
+    }
+}
+
+impl ToSql for List<u8> {
+    fn to_sql(self) -> Value { Value::Blob(self) }
+}
+
+impl FromSql for List<u8> {
+    /// A blob, or the UTF-8 bytes of a text.
+    fn from_sql(v: Value) throws (SqliteError) -> List<u8> {
+        match v {
+            Value::Blob(b) => b,
+            Value::Text(s) => s.as_bytes().to_list(),
+            _ => throw mismatch(v, "List<u8>"),
+        }
+    }
+}
+
+impl<T: ToSql> ToSql for T | none {
+    fn to_sql(self) -> Value {
+        match self {
+            none => Value::Null,
+            x => x.to_sql(),
+        }
+    }
+}
+
+impl<T: FromSql> FromSql for T | none {
+    fn from_sql(v: Value) throws (SqliteError) -> T | none {
+        if v == Value::Null { return none; }
+        try T::from_sql(v)
+    }
+}

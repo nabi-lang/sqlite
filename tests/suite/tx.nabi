@@ -1,0 +1,92 @@
+use sup::{err_of, mem, one};
+use pkg::{Connection, ErrorKind, SqliteError, Value};
+
+fn table() -> Connection {
+    let db = mem();
+    try! db.execute("CREATE TABLE t(n INTEGER)");
+    db
+}
+
+#[test]
+fn commit_and_rollback() {
+    let db = table();
+    let tx = try! db.begin();
+    assert(!db.is_autocommit());
+    try! db.execute("INSERT INTO t VALUES (1)");
+    try! tx.commit();
+    assert(db.is_autocommit());
+    let tx2 = try! db.begin();
+    try! db.execute("INSERT INTO t VALUES (2)");
+    try! tx2.rollback();
+    assert(one(db, "SELECT sum(n) FROM t") == Value::Integer(1));
+    // Over: a second commit says so; the drop does nothing.
+    let e = err_of([ref tx2] || { try tx2.commit(); });
+    assert(e.kind() == ErrorKind::Misuse && e.message().contains("is over"), e.message());
+}
+
+#[test]
+fn drop_rolls_back() {
+    let db = table();
+    {
+        let tx = try! db.begin_immediate();
+        try! db.execute("INSERT INTO t VALUES (5)");
+    }
+    assert(db.is_autocommit() && one(db, "SELECT count(*) FROM t") == Value::Integer(0));
+}
+
+fn insert_both(db: Connection, a: i64, b: i64) throws (SqliteError) {
+    let tx = try db.begin();
+    try db.execute("INSERT INTO t VALUES (?1)", [a]);
+    if b < 0 { throw SqliteError::new(1, "refused"); }
+    try db.execute("INSERT INTO t VALUES (?1)", [b]);
+    try tx.commit();
+}
+
+#[test]
+fn error_rolls_back() {
+    let db = table();
+    try! insert_both(db, 1, 2);
+    let e = err_of([ref db] || { try insert_both(db, 3, -1); });
+    assert(e.message() == "refused");
+    assert(one(db, "SELECT group_concat(n) FROM t") == Value::Text("1,2"));
+}
+
+#[test]
+fn nesting() {
+    let db = table();
+    let tx = try! db.begin();
+    let e = err_of([ref db] || { _ = try db.begin(); });
+    assert(e.message() == "cannot start a transaction within a transaction; nest with `savepoint` instead", e.message());
+    try! db.execute("INSERT INTO t VALUES (1)");
+    {
+        let a = try! db.savepoint("a");
+        try! db.execute("INSERT INTO t VALUES (2)");
+        {
+            let b = try! db.savepoint("b \"q\"");
+            try! db.execute("INSERT INTO t VALUES (4)");
+        }
+        try! a.commit();
+    }
+    {
+        let c = try! db.savepoint("c");
+        try! db.execute("INSERT INTO t VALUES (8)");
+        try! c.rollback();
+    }
+    try! tx.commit();
+    assert(one(db, "SELECT sum(n) FROM t") == Value::Integer(3));
+    // A savepoint outside a transaction is one itself.
+    {
+        let s = try! db.savepoint("solo");
+        try! db.execute("INSERT INTO t VALUES (16)");
+    }
+    assert(one(db, "SELECT sum(n) FROM t") == Value::Integer(3) && db.is_autocommit());
+}
+
+#[test]
+fn closed_under_transaction() {
+    let db = table();
+    let tx = try! db.begin();
+    db.close();
+    let e = err_of([ref tx] || { try tx.commit(); });
+    assert(e.kind() == ErrorKind::Misuse, e.message());
+}

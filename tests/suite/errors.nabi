@@ -1,0 +1,73 @@
+use sup::{err_of, mem};
+use pkg::{ErrorKind, Value};
+
+#[test]
+fn syntax() {
+    let db = mem();
+    let e = err_of([ref db] || { _ = try db.execute("SELECT 1,\n  2 FORM t"); });
+    assert(e.kind() == ErrorKind::Error && e.code() == 1 && e.message() == "near \"t\": syntax error", e.message());
+    assert(e.offset() == 19usize, f"{e.offset():?}");
+    assert(f"{e}" == "near \"t\": syntax error at 2:10 in `SELECT 1,\n  2 FORM t`", f"{e}");
+    let e2 = err_of([ref db] || { _ = try db.query_value("SELECT nothere FROM (SELECT 1 AS x)"); });
+    assert(e2.message() == "no such column: nothere" && e2.offset() == 7usize, f"{e2}");
+    assert(f"{e2:?}".starts_with("SqliteError(1, "));
+}
+
+#[test]
+fn constraints() {
+    let db = mem();
+    try! db.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT UNIQUE, v NOT NULL CHECK (v > 0))");
+    try! db.execute("INSERT INTO t(k, v) VALUES ('a', 1)");
+    let e = err_of([ref db] || { _ = try db.execute("INSERT INTO t(k, v) VALUES ('a', 2)"); });
+    assert(e.kind() == ErrorKind::Constraint && e.code() == 19 && e.extended_code() == 2067, f"{e:?}");
+    assert(e.message() == "UNIQUE constraint failed: t.k");
+    let e2 = err_of([ref db] || { _ = try db.execute("INSERT INTO t(k, v) VALUES ('b', NULL)"); });
+    assert(e2.extended_code() == 1299 && e2.message() == "NOT NULL constraint failed: t.v", f"{e2:?}");
+    let e3 = err_of([ref db] || { _ = try db.execute("INSERT INTO t(k, v) VALUES ('c', -1)"); });
+    assert(e3.extended_code() == 275, f"{e3:?}");
+    let e4 = err_of([ref db] || { _ = try db.execute("INSERT INTO t(id, v) VALUES (1, 5)"); });
+    assert(e4.extended_code() == 1555, f"{e4:?}");
+    // The failed statements changed nothing; the connection goes on.
+    assert(try! db.query_value("SELECT count(*) FROM t") == Value::Integer(1));
+}
+
+#[test]
+fn statement_shape() {
+    let db = mem();
+    let e = err_of([ref db] || { _ = try db.prepare("SELECT 1; SELECT 2"); });
+    assert(e.kind() == ErrorKind::Misuse && e.message().contains("execute_batch"), e.message());
+    let ok = try! db.prepare("SELECT 1; -- just a comment\n");
+    assert(ok.sql() == "SELECT 1; -- just a comment\n");
+    let e2 = err_of([ref db] || { _ = try db.prepare("  -- nothing\n"); });
+    assert(e2.message() == "the SQL holds no statement", e2.message());
+    let e3 = err_of([ref db] || { try db.execute_batch("CREATE TABLE a(x); INSERT INTO a VALUES (?1)"); });
+    assert(e3.message().contains("takes no parameters") && e3.sql() == "INSERT INTO a VALUES (?1)", f"{e3}");
+    let e4 = err_of([ref db] || { try db.execute_batch("CREATE TABLE b(x); SELEC 2"); });
+    assert(e4.message().contains("syntax error") && e4.sql() == "CREATE TABLE b(x); SELEC 2", f"{e4}");
+    assert(e4.offset() == 19usize && f"{e4}".contains(" at 1:20 "), f"{e4}");
+    let e5 = err_of([ref db] || { _ = try db.query_value("CREATE TABLE c(x)"); });
+    assert(e5.message().contains("run it with `execute`"), e5.message());
+    let e6 = err_of([ref db] || { _ = try db.query_row("SELECT 1 WHERE 0"); });
+    assert(e6.message().contains("no rows") && e6.message().contains("query_opt"), e6.message());
+}
+
+#[test]
+fn runtime_errors() {
+    let db = mem();
+    // An error while stepping resets the statement: it runs again.
+    let s = try! db.prepare("SELECT abs(?1)");
+    let e = err_of([ref s] || { _ = try s.query_value([i64::MIN]); });
+    assert(e.message() == "integer overflow", e.message());
+    assert(try! s.query_value([-3]) == Value::Integer(3));
+    // Errors from inside a query surface from the iterator.
+    let rows = try! db.query("SELECT json(value) FROM (SELECT '[1' AS value)");
+    let e2 = err_of([ref rows] || { _ = try rows.collect_all(); });
+    assert(e2.message() == "malformed JSON", e2.message());
+}
+
+#[test]
+fn readonly() {
+    let db = mem();
+    let e = err_of([ref db] || { _ = try db.execute("PRAGMA query_only = 1"); _ = try db.execute("CREATE TABLE t(x)"); });
+    assert(e.kind() == ErrorKind::ReadOnly, f"{e:?}");
+}

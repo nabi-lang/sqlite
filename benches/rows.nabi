@@ -1,0 +1,40 @@
+// Insert and read rows through a prepared statement, in memory.
+
+use pkg::Connection;
+use core::bench::Bench;
+use core::hint::black_box;
+
+fn table(n: i64) -> Connection {
+    let db = try Connection::open_in_memory() catch e { panic(f"{e}"); };
+    try db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, score REAL)") catch e { panic(f"{e}"); };
+    let ins = try db.prepare("INSERT INTO t(name, score) VALUES (?1, ?2)") catch e { panic(f"{e}"); };
+    let tx = try db.begin() catch e { panic(f"{e}"); };
+    for i in 0i64..n {
+        _ = try ins.execute([f"user {i}", i as f64 * 0.5]) catch e { panic(f"{e}"); };
+    }
+    try tx.commit() catch e { panic(f"{e}"); };
+    db
+}
+
+#[bench]
+fn insert_10k(b: Bench) {
+    b.iter(|| table(10000));
+}
+
+#[bench]
+fn select_10k(b: Bench) {
+    let db = table(10000);
+    let q = try db.prepare("SELECT id, name, score FROM t") catch e { panic(f"{e}"); };
+    b.iter(|| black_box(try q.query() catch e { panic(f"{e}"); }).len());
+}
+
+#[bench]
+fn point_query(b: Bench) {
+    let db = table(10000);
+    let q = try db.prepare("SELECT name FROM t WHERE id = ?1") catch e { panic(f"{e}"); };
+    let i = 0i64;
+    b.iter([ref i] || {
+        i = (i + 7919i64) % 10000i64 + 1i64;
+        black_box(try q.query_value([i]) catch e { panic(f"{e}"); })
+    });
+}

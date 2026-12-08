@@ -1,0 +1,64 @@
+// Threads: wasm32 has none, so these run on native targets only.
+
+#[cfg(not(target_arch = "wasm32"))]
+use pkg::{Connection, ErrorKind, Value};
+#[cfg(not(target_arch = "wasm32"))]
+use std::fs::TempDir;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn writers_on_one_file() {
+    assert(pkg::threadsafe());
+    let dir = try! TempDir::new("sqlite-test");
+    let path = dir.join("t.db").as_str();
+    {
+        let db = try! Connection::open(path);
+        _ = try! db.query_value("PRAGMA journal_mode = WAL");
+        try! db.execute("CREATE TABLE t(who INTEGER, n INTEGER)");
+    }
+    let hs: List<std::thread::JoinHandle<i64>> = List::new();
+    for w in 0..4 {
+        hs.push(std::thread::spawn(|| -> i64 {
+            let db = try! Connection::open(path);
+            try! db.busy_timeout(core::time::Duration::secs(30));
+            for i in 0..200 {
+                let tx = try! db.begin_immediate();
+                try! db.execute("INSERT INTO t VALUES (?1, ?2)", [w as i64, i as i64]);
+                try! tx.commit();
+            }
+            try! (try! db.query_row("SELECT count(*) FROM t WHERE who = ?1", [w as i64])).get::<i64>(0usize)
+        }));
+    }
+    for h in hs { assert(try! h.join() == 200); }
+    let db = try! Connection::open(path);
+    assert(try! db.query_value("SELECT count(*) FROM t") == Value::Integer(800));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn moved_to_a_thread() {
+    let db = try! Connection::open_in_memory();
+    try! db.execute("CREATE TABLE t(n)");
+    let h = std::thread::spawn(|| -> i64 {
+        try! db.execute("INSERT INTO t VALUES (7)");
+        try! (try! db.query_row("SELECT n FROM t")).get::<i64>(0usize)
+    });
+    assert(try! h.join() == 7);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn busy_without_timeout() {
+    let dir = try! TempDir::new("sqlite-test");
+    let path = dir.join("b.db").as_str();
+    let a = try! Connection::open(path);
+    try! a.execute("CREATE TABLE t(n)");
+    let b = try! Connection::open(path);
+    let tx = try! a.begin_immediate();
+    try b.execute("INSERT INTO t VALUES (1)") catch e {
+        assert(e.kind() == ErrorKind::Busy && e.message() == "database is locked", f"{e:?}");
+        try! tx.commit();
+        return;
+    };
+    panic("the second writer should have been refused");
+}

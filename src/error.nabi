@@ -1,0 +1,223 @@
+//! `SqliteError`: SQLite's result code, its message and the SQL that
+//! failed.
+
+use pkg::ffi;
+
+/// The class of an error: SQLite's primary result code.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ErrorKind {
+    /// SQL error or missing database (`SQLITE_ERROR`), e.g. a syntax
+    /// error or an unknown table.
+    Error,
+    /// Internal logic error in SQLite.
+    Internal,
+    /// Access permission denied.
+    Perm,
+    /// A callback asked to abort.
+    Abort,
+    /// The database file is locked by another connection.
+    Busy,
+    /// A table in the database is locked.
+    Locked,
+    /// Out of memory.
+    NoMem,
+    /// Write to a read-only database.
+    ReadOnly,
+    /// Interrupted by `Connection::interrupt`.
+    Interrupt,
+    /// Disk I/O error.
+    IoErr,
+    /// The database file is malformed.
+    Corrupt,
+    /// The database or disk is full.
+    Full,
+    /// The database file cannot be opened.
+    CantOpen,
+    /// File locking protocol error.
+    Protocol,
+    /// The schema changed under a statement.
+    Schema,
+    /// A string or blob is too big.
+    TooBig,
+    /// A constraint was violated (UNIQUE, NOT NULL, CHECK, FOREIGN KEY ..).
+    Constraint,
+    /// A value does not have the type asked for.
+    Mismatch,
+    /// The API was used wrongly, e.g. on a closed connection.
+    Misuse,
+    /// An authorizer denied the statement.
+    Auth,
+    /// A parameter or column index out of range, or an unknown name.
+    Range,
+    /// The file is not a database.
+    NotADb,
+    /// Any other code.
+    Other,
+}
+
+/// A failed SQLite call, or a value that did not fit.
+///
+/// ```nabi
+/// let db = try! sqlite::Connection::open_in_memory();
+/// try db.execute("SELEC 1") catch e {
+///     assert(e.kind() == sqlite::ErrorKind::Error);
+///     assert(e.message().contains("syntax error"));
+/// };
+/// ```
+#[derive(Clone)]
+pub struct SqliteError {
+    pub(pkg) code: i32;
+    pub(pkg) msg: str;
+    pub(pkg) sql: str;
+    pub(pkg) offset: i32;
+}
+
+impl SqliteError {
+    pub(pkg) fn new(code: i32, msg: str) -> SqliteError {
+        SqliteError { code: code, msg: msg, sql: "", offset: -1 }
+    }
+
+    pub(pkg) fn with_sql(self, sql: str) -> SqliteError {
+        SqliteError { code: self.code, msg: self.msg, sql: sql, offset: self.offset }
+    }
+
+    /// The error for `sql`, of which the failing text starts at byte `at`.
+    pub(pkg) fn within(self, sql: str, at: usize) -> SqliteError {
+        let off = if self.offset < 0 { self.offset } else { self.offset + at as i32 };
+        SqliteError { code: self.code, msg: self.msg, sql: sql, offset: off }
+    }
+
+    /// The error SQLite holds for connection `db` after a call returned `rc`.
+    pub(pkg) fn of(db: usize, rc: i32, sql: str) -> SqliteError {
+        if db == 0usize { return SqliteError::new(rc, ffi::errstr(rc)).with_sql(sql); }
+        let p = ffi::ptr(db);
+        let ext = unsafe { ffi::sqlite3_extended_errcode(p) };
+        // The connection's code is the last call's: trust `rc` when they
+        // disagree on the class.
+        let code = if (ext & 0xff) == (rc & 0xff) { ext } else { rc };
+        let off = unsafe { ffi::sqlite3_error_offset(p) };
+        SqliteError { code: code, msg: ffi::text(unsafe { ffi::sqlite3_errmsg(p) }), sql: sql, offset: off }
+    }
+
+    /// The class of the error.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// try! db.execute("CREATE TABLE t(k INTEGER PRIMARY KEY)");
+    /// try! db.execute("INSERT INTO t VALUES (1)");
+    /// try db.execute("INSERT INTO t VALUES (1)") catch e {
+    ///     assert(e.kind() == sqlite::ErrorKind::Constraint);
+    /// };
+    /// ```
+    pub fn kind(self) -> ErrorKind {
+        match self.code & 0xff {
+            1 => ErrorKind::Error,
+            2 => ErrorKind::Internal,
+            3 => ErrorKind::Perm,
+            4 => ErrorKind::Abort,
+            5 => ErrorKind::Busy,
+            6 => ErrorKind::Locked,
+            7 => ErrorKind::NoMem,
+            8 => ErrorKind::ReadOnly,
+            9 => ErrorKind::Interrupt,
+            10 => ErrorKind::IoErr,
+            11 => ErrorKind::Corrupt,
+            13 => ErrorKind::Full,
+            14 => ErrorKind::CantOpen,
+            15 => ErrorKind::Protocol,
+            17 => ErrorKind::Schema,
+            18 => ErrorKind::TooBig,
+            19 => ErrorKind::Constraint,
+            20 => ErrorKind::Mismatch,
+            21 => ErrorKind::Misuse,
+            23 => ErrorKind::Auth,
+            25 => ErrorKind::Range,
+            26 => ErrorKind::NotADb,
+            _ => ErrorKind::Other,
+        }
+    }
+
+    /// SQLite's primary result code (`SQLITE_CONSTRAINT` is 19).
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// try db.execute("SELECT * FROM nowhere") catch e { assert(e.code() == 1); };
+    /// ```
+    pub fn code(self) -> i32 { self.code & 0xff }
+
+    /// SQLite's extended result code (`SQLITE_CONSTRAINT_UNIQUE` is 2067).
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// try! db.execute_batch("CREATE TABLE t(k UNIQUE); INSERT INTO t VALUES (1)");
+    /// try db.execute("INSERT INTO t VALUES (1)") catch e { assert(e.extended_code() == 2067); };
+    /// ```
+    pub fn extended_code(self) -> i32 { self.code }
+
+    /// What went wrong, without the SQL.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// try db.execute("SELECT * FROM nowhere") catch e { assert(e.message() == "no such table: nowhere"); };
+    /// ```
+    pub fn message(self) -> str { self.msg }
+
+    /// The SQL that failed; `""` when the error is not about a statement.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// try db.execute("SELECT * FROM nowhere") catch e { assert(e.sql() == "SELECT * FROM nowhere"); };
+    /// ```
+    pub fn sql(self) -> str { self.sql }
+
+    /// The byte offset in `sql()` the error points at, when SQLite knows it.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// try db.execute("SELECT x FROM (SELECT 1 AS y)") catch e { assert(e.offset() == 7usize); };
+    /// ```
+    pub fn offset(self) -> usize | none {
+        if self.offset < 0 { none } else { self.offset as usize }
+    }
+}
+
+impl Display for SqliteError {
+    fn fmt(self, ref f: Formatter) throws (FmtError) {
+        let s = self.msg;
+        if self.sql != "" {
+            let at = match self.offset() {
+                o: usize => {
+                    let (line, col) = place(self.sql, o);
+                    f" at {line}:{col}"
+                },
+                none => "",
+            };
+            s = f"{s}{at} in `{self.sql}`";
+        }
+        try f.write_str(s)
+    }
+}
+
+impl Debug for SqliteError {
+    fn fmt(self, ref f: Formatter) throws (FmtError) { try f.write_str(f"SqliteError({self.code}, {self})") }
+}
+
+impl Error for SqliteError {}
+
+/// 1-based line and column (in code points) of byte `o` in `s`.
+fn place(s: str, o: usize) -> (usize, usize) {
+    let line = 1usize;
+    let col = 1usize;
+    let i = 0usize;
+    for c in s.chars() {
+        if i >= o { break; }
+        if c == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+        i += c.len_utf8();
+    }
+    (line, col)
+}

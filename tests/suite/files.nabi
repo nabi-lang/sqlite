@@ -1,0 +1,88 @@
+use sup::err_of;
+use pkg::{Connection, ErrorKind, OpenFlags, Value};
+use std::fs::TempDir;
+
+#[test]
+fn persist_and_reopen() {
+    let dir = try! TempDir::new("sqlite-test");
+    let path = dir.join("a.db").as_str();
+    {
+        let db = try! Connection::open(path);
+        try! db.execute_batch("CREATE TABLE t(k TEXT PRIMARY KEY, v BLOB); INSERT INTO t VALUES ('x', x'0102')");
+        assert(db.path() == path);
+    }
+    assert(std::fs::exists(path));
+    let db = try! Connection::open(path);
+    assert(try! db.query_value("SELECT v FROM t WHERE k = 'x'") == Value::Blob([1u8, 2u8]));
+    db.close();
+    let ro = try! Connection::open_with(path, OpenFlags { read_only: true });
+    assert(ro.is_readonly());
+    assert(try! ro.query_value("SELECT count(*) FROM t") == Value::Integer(1));
+    let e = err_of([ref ro] || { _ = try ro.execute("INSERT INTO t VALUES ('y', NULL)"); });
+    assert(e.kind() == ErrorKind::ReadOnly && e.message() == "attempt to write a readonly database", f"{e:?}");
+}
+
+#[test]
+fn missing_file() {
+    let dir = try! TempDir::new("sqlite-test");
+    let path = dir.join("none.db").as_str();
+    let e = err_of(|| { _ = try Connection::open_with(path, OpenFlags { create: false }); });
+    assert(e.kind() == ErrorKind::CantOpen && e.message() == f"cannot open `{path}`: unable to open database file", f"{e:?}");
+    assert(!std::fs::exists(path));
+    let e2 = err_of(|| { _ = try Connection::open(dir.join("no/such/dir.db").as_str()); });
+    assert(e2.kind() == ErrorKind::CantOpen);
+    let e3 = err_of(|| { _ = try Connection::open("a\0b"); });
+    assert(e3.kind() == ErrorKind::Misuse && e3.message().contains("NUL"), e3.message());
+}
+
+#[test]
+fn not_a_database() {
+    let dir = try! TempDir::new("sqlite-test");
+    let path = dir.join("junk.db").as_str();
+    try! std::fs::write(path, "this is not an SQLite database, just text that is long enough to have a header");
+    let db = try! Connection::open(path);
+    let e = err_of([ref db] || { _ = try db.query_value("SELECT count(*) FROM sqlite_schema"); });
+    assert(e.kind() == ErrorKind::NotADb, f"{e:?}");
+}
+
+#[test]
+fn uri() {
+    let dir = try! TempDir::new("sqlite-test");
+    let path = dir.join("u.db").as_str();
+    {
+        let db = try! Connection::open(path);
+        try! db.execute("CREATE TABLE t(x)");
+    }
+    let db = try! Connection::open_with(f"file:{path}?mode=ro", OpenFlags { uri: true });
+    assert(db.is_readonly());
+    // Named in-memory databases need URIs.
+    let m = try! Connection::open_with("file:mem1?mode=memory", OpenFlags { uri: true });
+    try! m.execute("CREATE TABLE t(x)");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wal_and_backup() {
+    let dir = try! TempDir::new("sqlite-test");
+    let path = dir.join("w.db").as_str();
+    let db = try! Connection::open(path);
+    assert(try! db.query_value("PRAGMA journal_mode = WAL") == Value::Text("wal"));
+    try! db.execute_batch("CREATE TABLE t(n); INSERT INTO t VALUES (1), (2), (3)");
+    let copy = dir.join("copy.db").as_str();
+    try! db.backup_to(copy);
+    let c = try! Connection::open(copy);
+    assert(try! c.query_value("SELECT sum(n) FROM t") == Value::Integer(6));
+    let e = err_of([ref db] || { try db.backup_to(dir.join("no/dir/x.db").as_str()); });
+    assert(e.kind() == ErrorKind::CantOpen, f"{e:?} {e.kind():?}");
+}
+
+#[test]
+fn backup_from_memory() {
+    let dir = try! TempDir::new("sqlite-test");
+    let db = sup::mem();
+    try! db.execute_batch("CREATE TABLE t(n); INSERT INTO t VALUES (42)");
+    let copy = dir.join("m.db").as_str();
+    try! db.backup_to(copy);
+    let c = try! Connection::open(copy);
+    assert(try! c.query_value("SELECT n FROM t") == Value::Integer(42));
+}

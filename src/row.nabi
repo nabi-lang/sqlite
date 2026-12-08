@@ -1,0 +1,161 @@
+//! `Row`: one result row, copied out of the statement.
+
+use pkg::ffi;
+use pkg::{FromSql, SqliteError, Value};
+
+/// A column by position (from 0) or by name. Names match as SQL does:
+/// exactly first, then ignoring ASCII case.
+///
+/// ```nabi
+/// let db = try! sqlite::Connection::open_in_memory();
+/// let r = try! db.query_row("SELECT 1 AS id, 'a' AS name");
+/// let i: sqlite::Column = 0usize;
+/// assert(try! r.get::<i64>(i) == try! r.get::<i64>("id"));
+/// ```
+pub type Column = usize | str;
+
+/// One result row. Its values are copied out when it is read, so it
+/// stays valid after the statement steps on or is finalized.
+///
+/// ```nabi
+/// let db = try! sqlite::Connection::open_in_memory();
+/// let r = try! db.query_row("SELECT 7 AS n, NULL AS note");
+/// assert(try! r.get::<i64>("n") == 7);
+/// assert(try! r.get::<str | none>("note") == none);
+/// ```
+#[derive(Clone, Debug)]
+pub struct Row {
+    cols: List<str>;
+    vals: List<Value>;
+}
+
+impl Row {
+    pub(pkg) fn new(cols: List<str>, vals: List<Value>) -> Row { Row { cols: cols, vals: vals } }
+
+    /// The number of columns.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// assert((try! db.query_row("SELECT 1, 2, 3")).len() == 3);
+    /// ```
+    pub fn len(self) -> usize { self.vals.len() }
+
+    /// The column names, in order.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// assert((try! db.query_row("SELECT 1 AS a, 2 AS b")).columns() == ["a", "b"]);
+    /// ```
+    pub fn columns(self) -> List<str> { self.cols }
+
+    /// The values, in column order.
+    ///
+    /// ```nabi
+    /// use sqlite::Value;
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// assert((try! db.query_row("SELECT 1, 'x'")).values() == [Value::Integer(1), Value::Text("x")]);
+    /// ```
+    pub fn values(self) -> List<Value> { self.vals }
+
+    /// The position of column `c`.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let r = try! db.query_row("SELECT 1 AS a, 2 AS b");
+    /// assert(try! r.index("B") == 1usize);
+    /// ```
+    pub fn index(self, c: Column) throws (SqliteError) -> usize {
+        match c {
+            i: usize => {
+                if i >= self.vals.len() {
+                    throw SqliteError::new(ffi::RANGE, f"column {i} is out of range: the row has {self.vals.len()} columns (from 0)");
+                }
+                i
+            },
+            name: str => {
+                for (i, n) in self.cols.iter().enumerate() {
+                    if n == name { return i; }
+                }
+                for (i, n) in self.cols.iter().enumerate() {
+                    if n.eq_ignore_case(name) { return i; }
+                }
+                let have = self.cols.iter().map(|n| f"`{n}`").collect::<List<str>>().join(", ");
+                throw SqliteError::new(ffi::RANGE, f"no column `{name}`; the columns are {have}");
+            },
+        }
+    }
+
+    /// Column `c` as a `Value`.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let r = try! db.query_row("SELECT 2.5 AS x");
+    /// assert(try! r.value("x") == sqlite::Value::Real(2.5));
+    /// ```
+    pub fn value(self, c: Column) throws (SqliteError) -> Value { self.vals[try self.index(c)] }
+
+    /// Column `c` as a `T`. A NULL reads only as `T | none` (or `Value`).
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let r = try! db.query_row("SELECT 'ada' AS name, 36 AS age, NULL AS email");
+    /// let name: str = try! r.get("name");
+    /// let age = try! r.get::<u8>(1usize);
+    /// let email = try! r.get::<str | none>("email");
+    /// assert(name == "ada" && age == 36u8 && email == none);
+    /// ```
+    pub fn get<T: FromSql>(self, c: Column) throws (SqliteError) -> T {
+        let i = try self.index(c);
+        try T::from_sql(self.vals[i]) catch e {
+            throw SqliteError::new(e.code, f"column `{self.cols[i]}` ({i}): {e.msg}");
+        }
+    }
+
+    /// `true` when the row has a column named `name`.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let r = try! db.query_row("SELECT 1 AS a");
+    /// assert(r.has("A") && !r.has("b"));
+    /// ```
+    pub fn has(self, name: str) -> bool { self.cols.iter().any(|n| n.eq_ignore_case(name)) }
+
+    /// The row as a `T`, a struct with `#[derive(Sql)]`.
+    ///
+    /// ```nabi
+    /// #[derive(sqlite::Sql)]
+    /// struct P { name: str; age: i64; }
+    ///
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let p = try! (try! db.query_row("SELECT 'ada' AS name, 36 AS age")).to::<P>();
+    /// assert(p.name == "ada" && p.age == 36);
+    /// ```
+    pub fn to<T: FromRow>(self) throws (SqliteError) -> T { try T::from_row(self) }
+
+    /// `true` when column `c` is NULL.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// assert(try! (try! db.query_row("SELECT NULL")).is_null(0usize));
+    /// ```
+    pub fn is_null(self, c: Column) throws (SqliteError) -> bool { self.vals[try self.index(c)] == Value::Null }
+}
+
+/// A Nabi value from a whole row; `#[derive(Sql)]` writes it for a
+/// struct, field by field from the columns of the same name.
+///
+/// ```nabi
+/// use sqlite::{FromRow, Row, SqliteError};
+/// struct Pair { a: i64; b: i64; }
+/// impl FromRow for Pair {
+///     fn from_row(r: Row) throws (SqliteError) -> Pair {
+///         Pair { a: try r.get("a"), b: try r.get("b") }
+///     }
+/// }
+/// let db = try! sqlite::Connection::open_in_memory();
+/// let p: Pair = try! (try! db.query_row("SELECT 1 AS a, 2 AS b")).to();
+/// assert(p.a + p.b == 3);
+/// ```
+pub trait FromRow {
+    fn from_row(r: Row) throws (SqliteError) -> Self;
+}

@@ -1,0 +1,493 @@
+//! `Connection`: an open database.
+
+use pkg::ffi;
+use pkg::statement::live;
+use pkg::{FromRow, Param, Row, Rows, SqliteError, Statement, Transaction, Value};
+use bare::ptr::{CPtr, addr_of};
+
+/// How `Connection::open_with` opens a database.
+///
+/// ```nabi
+/// let ro = sqlite::OpenFlags { read_only: true, create: false };
+/// assert(ro.read_only && !ro.uri);
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct OpenFlags {
+    /// Open for reading only; writes fail with `ErrorKind::ReadOnly`.
+    pub read_only: bool = false;
+    /// Create the file when it does not exist (ignored with `read_only`).
+    pub create: bool = true;
+    /// Read the path as a `file:` URI (`file:data.db?mode=ro&cache=private`).
+    pub uri: bool = false;
+    /// A database in memory; the path then names it only for URIs.
+    pub memory: bool = false;
+}
+
+/// An open database. It is closed when its owner leaves scope (or with
+/// `close`); statements still alive keep SQLite's side open until they
+/// are dropped, but every call on them then fails.
+///
+/// SQLite is built in serialized mode (on wasm32 without threads), so a
+/// connection may be moved to another thread. Each thread that writes
+/// should open its own connection and set `busy_timeout`.
+///
+/// ```nabi
+/// let db = try! sqlite::Connection::open_in_memory();
+/// try! db.execute_batch("CREATE TABLE kv(k TEXT PRIMARY KEY, v); INSERT INTO kv VALUES ('a', 1)");
+/// assert(try! db.query_value("SELECT v FROM kv WHERE k = ?1", ["a"]) == sqlite::Value::Integer(1));
+/// ```
+pub struct Connection {
+    db: Atomic<usize>;
+    path: str;
+}
+
+impl Drop for Connection {
+    fn drop(ref self) { self.shut(); }
+}
+
+impl Connection {
+    /// Open the database file `path` for reading and writing, creating
+    /// it when it does not exist. `":memory:"` is a database in memory.
+    ///
+    /// ```nabi norun
+    /// let db = try! sqlite::Connection::open("app.db");
+    /// ```
+    pub fn open(path: str) throws (SqliteError) -> Connection {
+        try Connection::open_with(path, OpenFlags {})
+    }
+
+    /// A new, empty database in memory, gone when the connection closes.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// assert(db.path() == ":memory:");
+    /// ```
+    pub fn open_in_memory() throws (SqliteError) -> Connection {
+        try Connection::open_with(":memory:", OpenFlags { memory: true })
+    }
+
+    /// Open `path` as `flags` say.
+    ///
+    /// ```nabi
+    /// let missing = std::env::temp_dir().join("sqlite-doc-missing.db").as_str();
+    /// try sqlite::Connection::open_with(missing, sqlite::OpenFlags { create: false }) catch e {
+    ///     assert(e.kind() == sqlite::ErrorKind::CantOpen);
+    /// };
+    /// ```
+    pub fn open_with(path: str, flags: OpenFlags) throws (SqliteError) -> Connection {
+        if path.contains("\0") {
+            throw SqliteError::new(ffi::MISUSE, f"the path `{path.replace("\0", "\\0")}` holds a NUL byte, which no file name can");
+        }
+        let ready = ffi::setup();
+        if ready != ffi::OK { throw SqliteError::new(ready, f"cannot set up SQLite: {ffi::errstr(ready)}"); }
+        let f = ffi::OPEN_EXRESCODE;
+        f = f | (if flags.read_only { ffi::OPEN_READONLY } else { ffi::OPEN_READWRITE });
+        if flags.create && !flags.read_only { f = f | ffi::OPEN_CREATE; }
+        if flags.uri { f = f | ffi::OPEN_URI; }
+        if flags.memory { f = f | ffi::OPEN_MEMORY; }
+        let raw: CPtr<c_void> = CPtr::null();
+        let rc = unsafe { ffi::sqlite3_open_v2(path, addr_of(raw), f, CPtr::null()) };
+        let h = raw.addr();
+        if rc != ffi::OK {
+            let e = SqliteError::of(h, rc, "");
+            if h != 0usize { unsafe { ffi::sqlite3_close_v2(raw) }; }
+            throw SqliteError::new(e.code, f"cannot open `{path}`: {e.msg}");
+        }
+        unsafe { ffi::sqlite3_extended_result_codes(raw, 1) };
+        Connection { db: Atomic::new(h), path: path }
+    }
+
+    /// The path it was opened with.
+    ///
+    /// ```nabi
+    /// assert((try! sqlite::Connection::open_in_memory()).path() == ":memory:");
+    /// ```
+    pub fn path(self) -> str { self.path }
+
+    fn shut(self) {
+        let h = self.db.swap(0usize);
+        if h != 0usize { unsafe { ffi::sqlite3_close_v2(ffi::ptr(h)) }; }
+    }
+
+    /// Close the connection now. Dropping it does the same.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// db.close();
+    /// ```
+    pub fn close(self) { self.shut(); }
+
+    fn handle(self, sql: str) throws (SqliteError) -> usize { try live(self.db, sql) }
+
+    /// Prepare one statement. Text after it other than whitespace and
+    /// comments is an error; `execute_batch` runs several.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let s = try! db.prepare("SELECT ?1 * 2");
+    /// assert(try! s.query_value([21]) == sqlite::Value::Integer(42));
+    /// ```
+    pub fn prepare(self, sql: str) throws (SqliteError) -> Statement {
+        let (s, rest) = try Statement::prepare(self.db, sql);
+        if s.is_empty() {
+            throw SqliteError::new(ffi::MISUSE, "the SQL holds no statement").with_sql(sql);
+        }
+        if rest < sql.len() {
+            let (t, _) = try Statement::prepare(self.db, sql[rest:]);
+            if !t.is_empty() {
+                throw SqliteError::new(ffi::MISUSE, "the SQL holds more than one statement; run it with `execute_batch`, or prepare each").with_sql(sql);
+            }
+        }
+        s
+    }
+
+    /// Run one statement with parameters `ps` (`?1`, `?2` .. in order).
+    /// The number of rows it inserted, updated or deleted.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// try! db.execute("CREATE TABLE t(a, b)");
+    /// assert(try! db.execute("INSERT INTO t VALUES (?1, ?2)", [1, "one"]) == 1u64);
+    /// ```
+    #[discardable]
+    pub fn execute(self, sql: str, ps: List<Param> = []) throws (SqliteError) -> u64 {
+        let s = try self.prepare(sql);
+        try s.bind_all(ps);
+        try s.execute()
+    }
+
+    /// `execute` with named parameters (`:name`, `@name`, `$name`).
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// try! db.execute("CREATE TABLE t(a, b)");
+    /// try! db.execute_named("INSERT INTO t VALUES (:a, :b)", [("a", 1), ("b", 2)]);
+    /// assert(try! db.query_value("SELECT a + b FROM t") == sqlite::Value::Integer(3));
+    /// ```
+    #[discardable]
+    pub fn execute_named(self, sql: str, ps: List<(str, Param)>) throws (SqliteError) -> u64 {
+        let s = try self.prepare(sql);
+        try s.bind_named(ps);
+        try s.execute()
+    }
+
+    /// Run every statement of `sql`, which takes no parameters: schema
+    /// scripts, pragmas.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// try! db.execute_batch("
+    ///     CREATE TABLE a(x);
+    ///     CREATE TABLE b(y); -- a comment
+    ///     INSERT INTO a VALUES (1);
+    /// ");
+    /// assert(try! db.query_value("SELECT count(*) FROM a") == sqlite::Value::Integer(1));
+    /// ```
+    pub fn execute_batch(self, sql: str) throws (SqliteError) {
+        let at = 0usize;
+        while at < sql.len() {
+            let part = sql[at:];
+            let (s, rest) = try Statement::prepare(self.db, part) catch e {
+                throw e.within(sql, at);
+            };
+            if s.is_empty() { break; }
+            if s.parameter_count() > 0usize {
+                throw SqliteError::new(ffi::RANGE, "`execute_batch` takes no parameters; run this statement with `execute`").with_sql(part[:rest].trim());
+            }
+            while try s.step() {}
+            at += rest;
+        }
+    }
+
+    /// Run a query with parameters `ps`; read its rows one at a time.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let names: List<str> = List::new();
+    /// try! for r in try! db.query("SELECT 'a' UNION ALL SELECT ?1", ["b"]) {
+    ///     names.push(try! r.get::<str>(0usize));
+    /// }
+    /// assert(names == ["a", "b"]);
+    /// ```
+    pub fn query(self, sql: str, ps: List<Param> = []) throws (SqliteError) -> Rows {
+        let s = try self.prepare(sql);
+        try s.bind_all(ps);
+        Rows::new(s)
+    }
+
+    /// `query` with named parameters.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let rows = try! (try! db.query_named("SELECT :x", [("x", 1)])).collect_all();
+    /// assert(rows.len() == 1);
+    /// ```
+    pub fn query_named(self, sql: str, ps: List<(str, Param)>) throws (SqliteError) -> Rows {
+        let s = try self.prepare(sql);
+        try s.bind_named(ps);
+        Rows::new(s)
+    }
+
+    /// Every row of a query as a `T`, a struct with `#[derive(Sql)]`.
+    ///
+    /// ```nabi
+    /// #[derive(sqlite::Sql)]
+    /// struct N { n: i64; }
+    ///
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let ns = try! db.query_as::<N>("SELECT value AS n FROM json_each('[1, 2]')");
+    /// assert(ns.len() == 2 && ns[1].n == 2);
+    /// ```
+    pub fn query_as<T: FromRow>(self, sql: str, ps: List<Param> = []) throws (SqliteError) -> List<T> {
+        let s = try self.prepare(sql);
+        try s.bind_all(ps);
+        try s.query_as::<T>()
+    }
+
+    /// The first row of a query; an error when there is none.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let r = try! db.query_row("SELECT 1 AS one, 2 AS two");
+    /// assert(try! r.get::<i64>("two") == 2);
+    /// ```
+    pub fn query_row(self, sql: str, ps: List<Param> = []) throws (SqliteError) -> Row {
+        let s = try self.prepare(sql);
+        try s.bind_all(ps);
+        try s.query_row()
+    }
+
+    /// The first row of a query, or `none`.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// assert(try! db.query_opt("SELECT 1 WHERE 0") is none);
+    /// ```
+    pub fn query_opt(self, sql: str, ps: List<Param> = []) throws (SqliteError) -> Row | none {
+        let s = try self.prepare(sql);
+        try s.bind_all(ps);
+        try s.query_opt()
+    }
+
+    /// The first column of the first row of a query; `Null` when there
+    /// is no row.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// assert(try! db.query_value("SELECT 6 * 7") == sqlite::Value::Integer(42));
+    /// ```
+    pub fn query_value(self, sql: str, ps: List<Param> = []) throws (SqliteError) -> Value {
+        let s = try self.prepare(sql);
+        try s.bind_all(ps);
+        try s.query_value()
+    }
+
+    /// Start a transaction (`BEGIN`). It rolls back when dropped before
+    /// `commit`.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// try! db.execute("CREATE TABLE t(n)");
+    /// {
+    ///     let tx = try! db.begin();
+    ///     try! db.execute("INSERT INTO t VALUES (1)");
+    /// } // not committed: rolled back
+    /// assert(try! db.query_value("SELECT count(*) FROM t") == sqlite::Value::Integer(0));
+    /// ```
+    pub fn begin(self) throws (SqliteError) -> Transaction {
+        try Transaction::start(self.db, "BEGIN", "COMMIT", "ROLLBACK")
+    }
+
+    /// Start a transaction that takes the write lock at once (`BEGIN
+    /// IMMEDIATE`), waiting for it up to the busy timeout.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let tx = try! db.begin_immediate();
+    /// try! tx.commit();
+    /// ```
+    pub fn begin_immediate(self) throws (SqliteError) -> Transaction {
+        try Transaction::start(self.db, "BEGIN IMMEDIATE", "COMMIT", "ROLLBACK")
+    }
+
+    /// Start a savepoint called `name`: a transaction that may nest in
+    /// another. It rolls back to where it started when dropped before
+    /// `commit`.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// try! db.execute("CREATE TABLE t(n)");
+    /// let tx = try! db.begin();
+    /// try! db.execute("INSERT INTO t VALUES (1)");
+    /// {
+    ///     let sp = try! db.savepoint("inner");
+    ///     try! db.execute("INSERT INTO t VALUES (2)");
+    /// } // rolled back to `inner`
+    /// try! tx.commit();
+    /// assert(try! db.query_value("SELECT sum(n) FROM t") == sqlite::Value::Integer(1));
+    /// ```
+    pub fn savepoint(self, name: str) throws (SqliteError) -> Transaction {
+        if name.contains("\0") { throw SqliteError::new(ffi::MISUSE, "a savepoint name cannot hold a NUL byte"); }
+        let q = "\"" + name.replace("\"", "\"\"") + "\"";
+        try Transaction::start(self.db, f"SAVEPOINT {q}", f"RELEASE {q}", f"ROLLBACK TO {q}; RELEASE {q}")
+    }
+
+    /// The rowid of the last row inserted on this connection.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// try! db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, s)");
+    /// try! db.execute("INSERT INTO t(s) VALUES ('a'), ('b')");
+    /// assert(db.last_insert_rowid() == 2);
+    /// ```
+    pub fn last_insert_rowid(self) -> i64 {
+        let h = self.db.load();
+        if h == 0usize { return 0i64; }
+        unsafe { ffi::sqlite3_last_insert_rowid(ffi::ptr(h)) }
+    }
+
+    /// Rows changed by the last INSERT, UPDATE or DELETE.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// try! db.execute_batch("CREATE TABLE t(n); INSERT INTO t VALUES (1), (2), (3); DELETE FROM t WHERE n > 1");
+    /// assert(db.changes() == 2u64);
+    /// ```
+    pub fn changes(self) -> u64 {
+        let h = self.db.load();
+        if h == 0usize { return 0u64; }
+        unsafe { ffi::sqlite3_changes64(ffi::ptr(h)) } as u64
+    }
+
+    /// Rows changed since the connection opened.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// try! db.execute_batch("CREATE TABLE t(n); INSERT INTO t VALUES (1), (2); UPDATE t SET n = 0");
+    /// assert(db.total_changes() == 4u64);
+    /// ```
+    pub fn total_changes(self) -> u64 {
+        let h = self.db.load();
+        if h == 0usize { return 0u64; }
+        unsafe { ffi::sqlite3_total_changes64(ffi::ptr(h)) } as u64
+    }
+
+    /// How long a statement waits for a lock another connection holds
+    /// before it fails with `ErrorKind::Busy`; 0 fails at once (the
+    /// default).
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// try! db.busy_timeout(core::time::Duration::secs(5));
+    /// ```
+    pub fn busy_timeout(self, d: core::time::Duration) throws (SqliteError) {
+        let h = try self.handle("");
+        let ms = d.as_ms();
+        let n = if ms > 2147483647i64 { 2147483647 } else if ms < 0i64 { 0 } else { ms as c_int };
+        let rc = unsafe { ffi::sqlite3_busy_timeout(ffi::ptr(h), n) };
+        if rc != ffi::OK { throw SqliteError::of(h, rc, ""); }
+    }
+
+    /// `true` outside a transaction.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let tx = try! db.begin();
+    /// assert(!db.is_autocommit());
+    /// try! tx.commit();
+    /// assert(db.is_autocommit());
+    /// ```
+    pub fn is_autocommit(self) -> bool {
+        let h = self.db.load();
+        h == 0usize || unsafe { ffi::sqlite3_get_autocommit(ffi::ptr(h)) } != 0
+    }
+
+    /// `true` when the main database was opened read-only.
+    ///
+    /// ```nabi
+    /// assert(!(try! sqlite::Connection::open_in_memory()).is_readonly());
+    /// ```
+    pub fn is_readonly(self) -> bool {
+        let h = self.db.load();
+        h != 0usize && unsafe { ffi::sqlite3_db_readonly(ffi::ptr(h), "main") } == 1
+    }
+
+    /// `true` until the connection is closed.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// let s = try! db.prepare("SELECT 1");
+    /// assert(db.is_open());
+    /// db.close();
+    /// try s.step() catch e { assert(e.kind() == sqlite::ErrorKind::Misuse); };
+    /// ```
+    pub fn is_open(self) -> bool { self.db.load() != 0usize }
+
+    /// The statements prepared on this connection and not finalized
+    /// yet: those whose owners are still in scope.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// {
+    ///     let s = try! db.prepare("SELECT 1");
+    ///     assert(db.statement_count() == 1usize);
+    /// }
+    /// assert(db.statement_count() == 0usize);
+    /// ```
+    pub fn statement_count(self) -> usize {
+        let h = self.db.load();
+        if h == 0usize { return 0usize; }
+        let n = 0usize;
+        let p = unsafe { ffi::sqlite3_next_stmt(ffi::ptr(h), CPtr::null()) };
+        while !p.is_null() {
+            n += 1;
+            p = unsafe { ffi::sqlite3_next_stmt(ffi::ptr(h), p) };
+        }
+        n
+    }
+
+    /// Stop the statement running on this connection, from another
+    /// thread: it fails with `ErrorKind::Interrupt`.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// db.interrupt(); // nothing runs: no effect
+    /// ```
+    pub fn interrupt(self) {
+        let h = self.db.load();
+        if h != 0usize { unsafe { ffi::sqlite3_interrupt(ffi::ptr(h)) }; }
+    }
+
+    /// Copy the whole database to the file `path` (replacing what is
+    /// there) with SQLite's online backup: a consistent copy even while
+    /// other connections write.
+    ///
+    /// ```nabi
+    /// let db = try! sqlite::Connection::open_in_memory();
+    /// try! db.execute_batch("CREATE TABLE t(n); INSERT INTO t VALUES (7)");
+    /// let dir = try! std::fs::TempDir::new("backup");
+    /// let path = dir.join("copy.db").as_str();
+    /// try! db.backup_to(path);
+    /// let copy = try! sqlite::Connection::open(path);
+    /// assert(try! copy.query_value("SELECT n FROM t") == sqlite::Value::Integer(7));
+    /// ```
+    pub fn backup_to(self, path: str) throws (SqliteError) {
+        let src = try self.handle("");
+        let dest = try Connection::open(path);
+        let to = dest.db.load();
+        let b = unsafe { ffi::sqlite3_backup_init(ffi::ptr(to), "main", ffi::ptr(src), "main") };
+        if b.is_null() {
+            let e = SqliteError::of(to, ffi::ERROR, "");
+            throw SqliteError::new(e.code, f"cannot back up to `{path}`: {e.msg}");
+        }
+        let rc = unsafe { ffi::sqlite3_backup_step(b, -1) };
+        let fin = unsafe { ffi::sqlite3_backup_finish(b) };
+        if rc != ffi::DONE {
+            throw SqliteError::new(rc, f"cannot back up to `{path}`: {ffi::errstr(rc)}");
+        }
+        if fin != ffi::OK {
+            let e = SqliteError::of(to, fin, "");
+            throw SqliteError::new(e.code, f"cannot back up to `{path}`: {e.msg}");
+        }
+    }
+}

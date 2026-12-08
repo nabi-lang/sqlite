@@ -1,0 +1,141 @@
+use sup::{err_of, mem, one};
+use pkg::{FromSql, Row, SqliteError, ToSql, Value};
+
+fn back(v: pkg::Param) -> Value {
+    let db = mem();
+    try! db.execute("CREATE TABLE t(x)");
+    try! db.execute("INSERT INTO t VALUES (?1)", [v]);
+    one(db, "SELECT x FROM t")
+}
+
+#[test]
+fn round_trips() {
+    assert(back(0) == Value::Integer(0));
+    assert(back(i64::MAX) == Value::Integer(i64::MAX));
+    assert(back(i64::MIN) == Value::Integer(i64::MIN));
+    assert(back(-1.5) == Value::Real(-1.5));
+    assert(back(1e308) == Value::Real(1e308));
+    assert(back(f64::INFINITY) == Value::Real(f64::INFINITY));
+    assert(back(true) == Value::Integer(1) && back(false) == Value::Integer(0));
+    assert(back(none) == Value::Null);
+    assert(back("") == Value::Text(""));
+    assert(back(Value::Null) == Value::Null);
+    let u = "héllo, 世界 🦋 \"quoted\" 'single' -- not a comment; DROP TABLE t";
+    assert(back(u) == Value::Text(u));
+    // A NUL inside text stays: the length is passed, not a C string.
+    assert(back("a\0b") == Value::Text("a\0b"));
+    let bytes: List<u8> = List::new();
+    for i in 0..256 { bytes.push(i as u8); }
+    assert(back(bytes) == Value::Blob(bytes));
+    let empty: List<u8> = List::new();
+    assert(back(empty) == Value::Blob(empty), "an empty blob is not NULL");
+    let big = "x".repeat(1 << 20);
+    assert(back(big) == Value::Text(big));
+    let bigb: List<u8> = List::filled(3000000, 7u8);
+    assert(back(bigb) == Value::Blob(bigb));
+}
+
+#[test]
+fn storage_classes() {
+    let db = mem();
+    let r = try! db.query_row("SELECT 1, 1.0, 'a', x'01', NULL, typeof(?1), typeof(?2)", [Value::Text("t"), Value::Blob([1u8])]);
+    assert(r.values() == [Value::Integer(1), Value::Real(1.0), Value::Text("a"), Value::Blob([1u8]), Value::Null, Value::Text("text"), Value::Text("blob")]);
+    assert(Value::Integer(1).kind() == "integer" && Value::Null.kind() == "null" && Value::Blob([]).kind() == "blob");
+    assert(Value::Null.is_null() && !Value::Integer(0).is_null());
+    assert(f"{Value::Blob([0u8, 171u8])}" == "x'00ab'" && f"{Value::Null}" == "NULL" && f"{Value::Integer(-3)}" == "-3");
+    // NaN has no SQLite form: it is stored as NULL.
+    assert(back(f64::NAN) == Value::Null);
+}
+
+#[test]
+fn typed_reads() {
+    let db = mem();
+    let r = try! db.query_row("SELECT 300 AS n, -5 AS neg, 2.5 AS x, 'é' AS c, 'text' AS s, x'ff00' AS b, NULL AS z, 1 AS t, 0 AS f");
+    assert(try! r.get::<i64>("n") == 300 && try! r.get::<i32>("n") == 300i32 && try! r.get::<u16>("n") == 300u16);
+    assert(try! r.get::<i8>("neg") == -5i8 && try! r.get::<isize>("neg") == -5isize);
+    assert(try! r.get::<f64>("x") == 2.5 && try! r.get::<f32>("x") == 2.5f32 && try! r.get::<f64>("n") == 300.0);
+    assert(try! r.get::<char>("c") == 'é');
+    assert(try! r.get::<str>("s") == "text" && try! r.get::<List<u8>>("s") == "text".as_bytes().to_list());
+    assert(try! r.get::<List<u8>>("b") == [255u8, 0u8]);
+    assert(try! r.get::<str | none>("z") == none && try! r.get::<str | none>("s") == "text");
+    assert(try! r.get::<i64 | none>("z") == none);
+    assert(try! r.get::<bool>("t") && !try! r.get::<bool>("f"));
+    assert(try! r.get::<Value>("z") == Value::Null);
+    assert(try! r.is_null("z") && !try! r.is_null("n"));
+    assert(try! r.get::<u64>("n") == 300u64 && try! r.get::<usize>("n") == 300usize);
+}
+
+#[test]
+fn mismatches() {
+    let db = mem();
+    let r = try! db.query_row("SELECT 300 AS n, NULL AS z, 'ab' AS s, 2.5 AS x, -1 AS neg");
+    let e = err_of(|| { _ = try r.get::<u8>("n"); });
+    assert(e.kind() == pkg::ErrorKind::Range && e.message() == "column `n` (0): 300 is out of range for u8; read it as `i64`", e.message());
+    let e2 = err_of(|| { _ = try r.get::<i64>("z"); });
+    assert(e2.kind() == pkg::ErrorKind::Mismatch && e2.message() == "column `z` (1): expected i64, found null; read it as `i64 | none`", e2.message());
+    let e3 = err_of(|| { _ = try r.get::<i64>("s"); });
+    assert(e3.message() == "column `s` (2): expected i64, found text; read it as `str`", e3.message());
+    let e4 = err_of(|| { _ = try r.get::<i64>("x"); });
+    assert(e4.message().ends_with("read it as `f64`"), e4.message());
+    let e5 = err_of(|| { _ = try r.get::<char>("s"); });
+    assert(e5.message().contains("2 characters"), e5.message());
+    let e6 = err_of(|| { _ = try r.get::<u32>("neg"); });
+    assert(e6.kind() == pkg::ErrorKind::Range, e6.message());
+    let e7 = err_of(|| { _ = try r.get::<str>("x"); });
+    assert(e7.message().contains("expected str, found real"), e7.message());
+    let e8 = err_of(|| { _ = try r.get::<bool>("s"); });
+    assert(e8.kind() == pkg::ErrorKind::Mismatch);
+}
+
+#[test]
+fn columns_by_name_and_index() {
+    let db = mem();
+    let r = try! db.query_row("SELECT 1 AS Id, 2 AS id, 3 AS other");
+    assert(try! r.get::<i64>("Id") == 1 && try! r.get::<i64>("id") == 2, "exact name first");
+    assert(try! r.get::<i64>("OTHER") == 3, "then any case");
+    assert(try! r.index("other") == 2usize);
+    let e = err_of(|| { _ = try r.get::<i64>("nope"); });
+    assert(e.kind() == pkg::ErrorKind::Range && e.message() == "no column `nope`; the columns are `Id`, `id`, `other`", e.message());
+    let e2 = err_of(|| { _ = try r.get::<i64>(3usize); });
+    assert(e2.message() == "column 3 is out of range: the row has 3 columns (from 0)", e2.message());
+}
+
+struct Point { x: i64; y: i64; }
+
+impl ToSql for Point {
+    fn to_sql(self) -> Value { Value::Text(f"{self.x},{self.y}") }
+}
+
+impl FromSql for Point {
+    fn from_sql(v: Value) throws (SqliteError) -> Point {
+        let s = try str::from_sql(v);
+        let (a, b) = s.split_once(",") ?? { throw SqliteError::new(20, f"`{s}` is not a point"); };
+        Point { x: try a.parse::<i64>() catch _ { 0i64 }, y: try b.parse::<i64>() catch _ { 0i64 } }
+    }
+}
+
+#[test]
+fn own_types() {
+    let db = mem();
+    try! db.execute("CREATE TABLE t(p TEXT)");
+    try! db.execute("INSERT INTO t VALUES (?1)", [Point { x: 3, y: -4 }.to_sql()]);
+    let p = try! (try! db.query_row("SELECT p FROM t")).get::<Point>(0usize);
+    assert(p.x == 3 && p.y == -4);
+    let q: Point | none = try! (try! db.query_row("SELECT NULL")).get(0usize);
+    assert(q is none);
+    let e = err_of([ref db] || { _ = try (try db.query_row("SELECT 'bad'")).get::<Point>(0usize); });
+    assert(e.message() == "column `'bad'` (0): `bad` is not a point", e.message());
+}
+
+#[test]
+fn to_sql_impls() {
+    assert(7i8.to_sql() == Value::Integer(7) && 7u32.to_sql() == Value::Integer(7) && 7i32.to_sql() == Value::Integer(7));
+    assert(true.to_sql() == Value::Integer(1) && 'x'.to_sql() == Value::Text("x"));
+    assert(1.5f32.to_sql() == Value::Real(1.5));
+    let n: i64 | none = none;
+    assert(n.to_sql() == Value::Null);
+    let m: i64 | none = 5;
+    assert(m.to_sql() == Value::Integer(5));
+    let r: Row = try! mem().query_row("SELECT ?1", [m.to_sql()]);
+    assert(try! r.get::<i64>(0usize) == 5);
+}
