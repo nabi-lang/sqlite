@@ -20,7 +20,7 @@ compiled in.
 nabi add sqlite
 ```
 
-Needs Nabi 0.1.14 or later.
+Needs Nabi 0.2 or later.
 
 ## Usage
 

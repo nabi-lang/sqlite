@@ -1,8 +1,8 @@
 Package {
     name: "sqlite",
-    version: "0.1.0",
-    nabi_version: "0.1.14",
-    toolchain: "0.1",
+    version: "0.2.0",
+    nabi_version: "0.2.0",
+    toolchain: "0.2",
     description: "SQLite 3 bindings with the library built in: connections, prepared statements, typed rows, transactions, FTS5 and JSON",
     license: "MIT OR Apache-2.0",
     repository: "https://github.com/nabi-lang/sqlite",
