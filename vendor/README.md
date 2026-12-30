@@ -22,18 +22,18 @@ the object is cached).
 
 ## Compile options (`nabi.nabion`)
 
-| Define | Why |
-|---|---|
-| `SQLITE_DISABLE_INTRINSIC` | nabicc has no `__int128`, and no MSVC `__umulh` |
-| `SQLITE_OMIT_SEH` | nabicc has no `__try` (Windows) |
-| `SQLITE_OMIT_LOAD_EXTENSION` | no loading of native extensions at run time |
-| `SQLITE_OMIT_DEPRECATED`, `SQLITE_OMIT_SHARED_CACHE` | unused, as SQLite recommends |
-| `SQLITE_DQS=0` | double quotes name identifiers only; strings take single quotes |
-| `SQLITE_DEFAULT_MEMSTATUS=0` | no global memory statistics (and their lock) |
-| `SQLITE_DEFAULT_WAL_SYNCHRONOUS=1` | `synchronous=NORMAL` in WAL mode, as SQLite recommends |
-| `SQLITE_LIKE_DOESNT_MATCH_BLOBS` | `LIKE` and `GLOB` skip blobs |
-| `SQLITE_ENABLE_FTS5`, `SQLITE_ENABLE_RTREE`, `SQLITE_ENABLE_MATH_FUNCTIONS` | full-text search, R*Tree, `sqrt()` and friends |
-| `HAVE_USLEEP` | busy waits sleep in milliseconds, not whole seconds |
+| Define                                                                      | Why                                                             |
+| --------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `SQLITE_DISABLE_INTRINSIC`                                                  | nabicc has no `__int128`, and no MSVC `__umulh`                 |
+| `SQLITE_OMIT_SEH`                                                           | nabicc has no `__try` (Windows)                                 |
+| `SQLITE_OMIT_LOAD_EXTENSION`                                                | no loading of native extensions at run time                     |
+| `SQLITE_OMIT_DEPRECATED`, `SQLITE_OMIT_SHARED_CACHE`                        | unused, as SQLite recommends                                    |
+| `SQLITE_DQS=0`                                                              | double quotes name identifiers only; strings take single quotes |
+| `SQLITE_DEFAULT_MEMSTATUS=0`                                                | no global memory statistics (and their lock)                    |
+| `SQLITE_DEFAULT_WAL_SYNCHRONOUS=1`                                          | `synchronous=NORMAL` in WAL mode, as SQLite recommends          |
+| `SQLITE_LIKE_DOESNT_MATCH_BLOBS`                                            | `LIKE` and `GLOB` skip blobs                                    |
+| `SQLITE_ENABLE_FTS5`, `SQLITE_ENABLE_RTREE`, `SQLITE_ENABLE_MATH_FUNCTIONS` | full-text search, R*Tree, `sqrt()` and friends                  |
+| `HAVE_USLEEP`                                                               | busy waits sleep in milliseconds, not whole seconds             |
 
 Threading is SQLite's default, serialized; on wasm32 `sqlite3.c` turns
 threads off itself.
